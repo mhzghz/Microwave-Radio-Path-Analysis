@@ -73,9 +73,8 @@ I also put together a large (214+ GB) single file which contains the converted S
 
 It is available here as 'splat-hd.tgz': https://archive.org/details/sdf-hd
 
-***Try it out!*** 
+[Try it out!](http://gbppr.ddns.net/path.main.cgi)
 
-http://gbppr.ddns.net/path.main.cgi
 
 ![Example terrain and path profile](TerrainProfile1.png)
 
