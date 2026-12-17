@@ -39,7 +39,7 @@ In '/etc/apache2/apache2.conf' you may need to add/edit a section that looks lik
      AllowOverride None
      </Directory>
 
-Install 'path.main.cgi' and 'path.cgi' in '/www/cgi-bin' and 'chmod 755' them.
+Install 'path.main.cgi' and 'path.cgi' in '/www/cgi-bin' and 'chmod +x' them.
 
 Install 'path.png', 'nlcd.png', 'Annual_Average_Temperature_Map.png' in '/www/pics'.
 
@@ -84,7 +84,24 @@ It is available here as 'splat-hd.tgz': https://archive.org/details/sdf-hd
 ![Example HD land cover profile](LULCProfile1-hd.png)
 
 
+v3.0 now as some AI slop!
 
+Move 'rf_link_report.pl' to /usr/local/bin and run 'chmod +x /usr/local/bin/rf_link_report.pl'
+
+Run '/usr/local/bin/rf_link_report.pl --help' to see the parameters you can tweak.
+
+This generates a satellite overview of the microwave path along with an attempt at calculating the correct "clutter" heights from the satellite photo. 
+
+It's not as accurate as the proper NLCD data, but it took like 30 seconds to make...
+
+![Example satellite land profile](rf_report_topo.jpg)
+
+
+Move 'rf3d.cgi' into '/www/cgi-bin' and 'chmod +x rf3d.cgi'
+
+You'll need to update 'path.cgi' so the URL points to your sever.
+
+This generates a really cool (and stand-alone) "zoom along the RF path" view, including another attempt at "clutter" height generation.
 
 
 
