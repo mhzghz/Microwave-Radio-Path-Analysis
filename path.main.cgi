@@ -313,7 +313,7 @@ print <<EOF;
 <option>Knife-Edge Diffraction</option>
 <option>Ground reflections</option>
 <option>Buildings, Billboards, Large Industrial Structures, etc.</option>
-<option>Trees and Animals, etc.</option>
+<option>Trees, Animals, Monsters, etc.</option>
 </select></td></tr>
 <tr><td></td></tr></table>
 </td></tr></table>
@@ -1006,7 +1006,7 @@ print <<EOF;
 <blockquote>
 <p><b><font color="red">EXPERIMENTAL - WORK IN PROGRESS - MAY GIVE WEIRD RESULTS</font></b></p>
 
-<p><a href="http://www.gbppr.net/splat/path.html">Microwave Radio Path Analysis Notes</a>&nbsp;&nbsp;<tt>&lt;---</tt> Read this first.</p>
+<p><a href="http://www.gbppr.net/splat/path.html">Microwave Radio Path Analysis Notes</a>&nbsp;&nbsp;<tt>&lt;---</tt> <i><b>Read this first!</b></i></p>
 
 <p>1.)&nbsp;&nbsp;Don't forget to take into account any radome loss.&nbsp;&nbsp;For sealed Yagi antennas, radome loss is usually included in the antenna's specified gain.&nbsp;&nbsp;"Wet" radome loss can be 2 dB or more.</p>
 

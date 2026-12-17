@@ -14,6 +14,7 @@ $ENV{PATH} = "/bin:/usr/bin:/usr/local/bin";
 select STDOUT;
 $| = 1;
 use warnings;
+use CGI::Carp qw(fatalsToBrowser);
 require "flush.pl";
 
 use Math::Trig;
@@ -22,12 +23,13 @@ use Time::Piece;
 use Geo::Coder::OSM;       # For LAT/LON to state decoding / Install: sudo cpan Geo::Coder::OSM
 use Geo::Coordinates::UTM; # For UTM results / Install: sudo cpan Geo::Coordinates::UTM
 use GIS::Distance;         # For the Vincenty great-circle distance calculations / Install: sudo cpan GIS::Distance
-
+                           # sudo apt install -y libcrypt-dev if you get a "crypt.h" error
+						   
 ## User Setup
 #
 my $banner     = "A service of Green Bay Professional Packet Radio - <a href=\"http://www.gbppr.net\">www.gbppr.net</a>";
 my $url        = "http://gbppr.ddns.net/path.main.cgi";
-my $ver        = "v2.80"; # Jan2025
+my $ver        = "v3.00"; # Dec2026
 my $splat      = "/usr/local/bin/splat";
 my $splatdir   = "/usr/splat/sdf";
 my $splatdirhd = "/usr/splat/sdf-hd";
@@ -38,6 +40,8 @@ my $do_utm     = "yes"; # Calculates UTM coordinates - Requires the installation
 my $do_lulc    = "yes"; # Generates U.S land coverage maps - Requires land usage data and the "ptelev" util from FCC's TVStudy program: https://www.fcc.gov/oet/tvstudy
 my $do_vinc    = "yes"; # Uses the proper Vincenty great-circle distance calculations 
                         # Requires the installation of GIS::Distance / https://metacpan.org/pod/GIS::Distance::Vincenty
+my $do_ai     = "yes";  # Fancy AI Experiments - Install: cpanm GD LWP::UserAgent LWP::Protocol::https
+
 my $DEBUG      = 0;  # 0=leave temp files 1=delete temp file
 
 ## Create a random directory for working files
@@ -2131,7 +2135,7 @@ open(F, ">", "splat2.gp") or die "Can't open splat2.gp: $!\n";
   print F "set mxtics 20\n";
   print F "set tics out\n";
   print F "set border 7\n";
-  print F "set label 3 '\\U+1F6F8'\n"; # ufo
+  #print F "set label 3 '\\U+1F6F8'\n"; # ufo
   print F "set label 3 at screen 0.015, screen 0.97 font ',30'\n";
   print F "set key below enhanced font \"Helvetica,18\"\n";
   print F "set grid back xtics ytics mxtics mytics\n";
@@ -6506,7 +6510,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 	print F "set encoding utf8\n";
 	print F "set label 1 '\\U+1F985'\n"; # eagle
     print F "set label 2 '\\U+1F983'\n"; # turkey
-    print F "set label 3 '\\U+1F6F8'\n"; # ufo
+	print F "set label 3 '\\U+1F6F8'\n"; # ufo
 	print F "set label 4 '\\U+1F986'\n"; # duck
     $eagle  = sprintf "%.2f", rand(0.87-0.60) + 0.61;
     $turkey = sprintf "%.2f", rand(0.81-0.55) + 0.54;
@@ -7083,6 +7087,12 @@ elsif ($country_tx ne "United States") {
 #
 $outpdf = "$rx_name" . "-to-" . "$tx_name" . ".pdf";
 
+# Add Image Watermark
+system("/usr/bin/composite -dissolve 10% -gravity center ../../../../pics/logo.gif TerrainProfile1.png TerrainProfile1-wm.png");
+system("/usr/bin/convert TerrainProfile1-wm.png -pointsize 40 -gravity center -fill \"rgba(0,0,0,0.1)\" -annotate +50+50 \"GBPPR\" TerrainProfile1.png");
+#system("/usr/bin/composite -dissolve 10% -gravity center ../../../../pics/logo.gif LULCProfile1.png LULCProfile1.png-wm.png");
+#system("/usr/bin/convert LULCProfile1.png-wm.png -pointsize 40 -gravity center -fill \"rgba(0,0,0,0.1)\" -annotate +50+50 \"GBPPR\" LULCProfile1.png");
+
 print "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n";
 print "<html><head>\n";
 print "<title>Microwave Radio Path Analysis Results</title>\n";
@@ -7362,7 +7372,7 @@ print "</table><br><br>\n";
 #print "<b>          One-Way Multipath Probability of Outage :</b> <font color=\"blue\">$SES_div_fs_yr</font> SES/year  (<font color=\"blue\">$SES_div_fs_per</font>%)\n";
 #print "<b>        Annual Multipath Severely Errored Seconds :</b> <font color=\"blue\">$worst_div_fs_yr</font> $worst_div_fs_yr_val\n";
 
-print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>Terrain Analysis Reports</b></font></td></tr></table><br>\n";
+print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table><br>\n";
 print "<table border=\"1\" cellpadding=\"6\">\n";
 print "<tr>\n";
 print "<td bgcolor=\"#CCCCBB\">\n";
@@ -7470,7 +7480,8 @@ while ($line = <F>) {
 }
 close F;
 
-print "</font></pre></td></tr></table>\n";
+print "</font></pre></td></tr></table><br>\n";
+print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Coverage Reports</b></font></td></tr></table>\n";
 print "<br><b>General Coverage Topographical Map<br>$country_tx ($city_tx, $state_tx)</b><br><a href=\"tmp/$mon-$mday/$RAN/TopoMap.png\"><img src=\"tmp/$mon-$mday/$RAN/TopoMap.png\" height=\"480\" width=\"640\"></a>\n";
 
 if ($do_div eq "no") {
@@ -7491,13 +7502,28 @@ elsif ($do_div eq "yes") {
   print "<br><br><b>Approximate Omnidirectional ITM Path Loss Coverage at $rx_div_name</b><br><a href=\"tmp/$mon-$mday/$RAN/LossMap-div.png\"><img src=\"tmp/$mon-$mday/$RAN/LossMap-div.png\" height=\"480\" width=\"640\"></a>\n";
 }
 
-print "<br><br><a href=\"tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name.kml\"><b>Google Earth KML File</b></a>\n";
 print "<br><br><a href=\"tmp/$mon-$mday/$RAN/$outpdf\"><b>Microwave Radio Path Analysis PDF Report</b></a>\n";
+
+print "<br><br><a href=\"tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name.kml\"><b>Google Earth KML File</b></a>\n";
+
 print "<br><br><b>Links to USGS topoView :&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT1/$LON1_geo\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT2/$LON2_geo\">$rx_name</a></b>\n";
+
 print "<br><br><b>Links to CapTopo :&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT1,$LON1_geo&z=15&b=mbt\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT2,$LON2_geo&z=15&b=mbt\">$rx_name</a></b>\n";
+
 print "<br><br><b>Links to OpenStreetMap :&nbsp;&nbsp;<a href=\"https://www.openstreetmap.org/?mlat=$LAT1&mlon=$LON1_geo#map=16/$LAT1/$LON1_geo\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://www.openstreetmap.org/?mlat=$LAT2&mlon=$LON2_geo#map=16/$LAT2/$LON2_geo\">$rx_name</a></b>\n";
+
 print "<br><br><b>Links to Google Maps :&nbsp;&nbsp;<a href=\"https://www.google.com/maps/search/?api=1&query=$LAT1,$LON1_geo\">$tx_name</a>&nbsp;&nbsp;&nbsp;&nbsp;<a href=\"https://www.google.com/maps/search/?api=1&query=$LAT2,$LON2_geo\">$rx_name</a></b>\n";
-print "<br><br><font size=\"-1\"><a href=\"http://www.gbppr.net\">GBPPR RadLab</a> $ver</font><br><font color=\"red\"><b>EXPERIMENTAL</b></font>\n";
+
+## Fancy AI Experiments
+#
+if ($do_ai eq "yes") {
+  system("/usr/local/bin/rf_link_report.pl --lat1 $LAT1 --lon1 $LON1_geo --h1 $tx_ant_ht_m --name1 $tx_name --lat2 $LAT2 --lon2 $LON2_geo --h2 $rx_ant_ht_m --name2 $rx_name --freq $frq_ghz --k $k_dec --map sat --clutter auto --out rf_report_topo.jpg >/dev/null 2>&1");
+  print "<br><br><font color=\"red\"><b>&uarr; Humans&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Fancy AI Experiments &darr;</b></font>\n";
+  print "<br><a href=\"tmp/$mon-$mday/$RAN/rf_report_topo.jpg\"><img src=\"tmp/$mon-$mday/$RAN/rf_report_topo.jpg\" height=\"480\" width=\"640\"></a>\n";
+  print "<br><br><a href=\"http://gbppr.ddns.net/cgi-bin/rf3d.cgi?lat1=$LAT1&lon1=$LON1_geo&h1=$tx_ant_ht_m&name1=$tx_name&lat2=$LAT2&lon2=$LON2_geo&h2=$rx_ant_ht_m&name2=$rx_name&freq=$frq_ghz&k=$k_dec\" rel=\"noopener\" target=\"_blank\"><b>RF Path Zoom-Along-the-Earth Thing</b></a>";
+}
+
+print "<br><br><font size=\"-1\"><a href=\"http://www.gbppr.net\">GBPPR Radiation Laboratory</a> $ver</font>\n";
 print "<br><br>\n";
 print "<hr noshade size=\"10\">\n";
 print "<h3><p><i>Knowledge is Power</i></p></h3>\n";
@@ -7735,7 +7761,7 @@ open(F, ">", "index3.html") or die "Can't open index3.html: $!\n" ;
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
   print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
-  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
+  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Without Spaced Vertical Antenna Diversity (Vigants/Free-Space)</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>Without Rain Loss</b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>With Rain Loss (Crane)</b></td></tr>\n";
@@ -7780,7 +7806,7 @@ open(F, ">", "haat.html") or die "Can't open haat.html: $!\n" ;
   print F "<html><head><title>HAAT Calculations</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
   print F "<pre><font color=\"maroon\"><b>SPLAT! HAAT Calculation</b></font>\n\n";
 
   open(F1, "<", "$tx_name-site_report.txt") or die "Can't open file $tx_name-site_report.txt: $!\n";
@@ -7818,7 +7844,7 @@ open(F, ">", "splat.html") or die "Can't open splat.html: $!\n" ;
   print F "<html><head><title>SPLAT! Calculations</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
   print F "\n<pre><font color=\"maroon\"><b>SPLAT! Path Profile Calculations</b></font>\n\n";
 
   $found = 0;
@@ -7871,10 +7897,10 @@ close F;
 
 open(F, ">", "index5.html") or die "Can't open index5.html: $!\n" ;
   print F "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n";
-  print F "<html><head><title>Coverage Reports</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
+  print F "<html><head><title>SPLAT! Coverage Reports</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>Coverage Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Coverage Reports</b></font></td></tr></table></center><br>\n";
   print F "<center>\n";
   print F "<p><img src=\"TopoMap.png\" height=\"480\" width=\"640\"><br><b>General Coverage Topographical Map<br>$country_tx ($city_tx, $state_tx)</b></p>\n";
   if ($do_div eq "no") {
@@ -7893,8 +7919,13 @@ open(F, ">", "index5.html") or die "Can't open index5.html: $!\n" ;
     print F "<p><img src=\"LossMap-div.png\" height=\"480\" width=\"640\"><br><b>Approximate Omnidirectional ITM Path Loss Coverage at $rx_div_name</b></p>\n";
   }
   print F "<br><br><font size=\"-1\">\n";
-  print F "<table border=\1\" cellpadding=\"3\"><tr><td bgcolor=\"#BABBBE\"><center>\n";
-  print F "These calculations are only estimates based on the provided data.<br>There is no guarantee that a microwave link is possible, even if it \"looks\" O.K.<br>This is mostly just for fun and I have no idea if it's accurate.<br><a href=\"http://www.gbppr.net\">GBPPR RadLab</a> $ver<br><font color=\"red\"><b>EXPERIMENTAL</b></font></center></font>\n";
+  print F "<table border=\"1\" cellpadding=\"3\"><tr><td bgcolor=\"#BABBBE\"><center>\n";
+ 
+  # Logo Version
+  print F "These calculations are only estimates based on the provided data.<br>There is no guarantee that a microwave link is possible, even if it \"looks\" O.K.<br>This is mostly just for fun and I have no idea if it's accurate.<br><img src=\"../../../../gbppr-4.jpg\" height=\"210\"><br><a href=\"http://www.gbppr.net\">GBPPR Radiation Laboratory</a> $ver</center></font>\n";
+  # No Logo Version
+  #print F "These calculations are only estimates based on the provided data.<br>There is no guarantee that a microwave link is possible, even if it \"looks\" O.K.<br>This is mostly just for fun and I have no idea if it's accurate.<br><a href=\"http://www.gbppr.net\">GBPPR Radiation Laboratory</a> $ver</center></font>\n";
+
   print F "</center></font></body></html>\n";
 close F;
 
