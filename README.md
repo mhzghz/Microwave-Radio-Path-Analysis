@@ -103,6 +103,6 @@ Move 'rf3d.cgi' into '/www/cgi-bin' and 'chmod +x rf3d.cgi'
 
 You'll need to update 'path.cgi' so the URL points to your sever and the location of 'rf3d.cgi'
 
-This generates a really cool (and stand-alone) "zoom along the RF path" view, including another attempt at "clutter" height generation.
+The CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (with real OSM building footprints + satellite vegetation + 3D Fresnel tubes), including another attempt at "clutter" height generation.
 
 [***Try it out!***](http://gbppr.ddns.net/cgi-bin/rf3d.cgi?lat1=44.526944&lon1=-88.043056&h1=7.62&name1=TX&lat2=44.501111&lon2=-87.947500&h2=4.57&name2=RX&freq=2.4670&k=1.33)
