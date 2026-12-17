@@ -74,6 +74,7 @@ I also put together a large (214+ GB) single file which contains the converted S
 It is available here as 'splat-hd.tgz': https://archive.org/details/sdf-hd
 
 ***Try it out!*** 
+
 http://gbppr.ddns.net/path.main.cgi
 
 ![Example terrain and path profile](TerrainProfile1.png)
@@ -105,7 +106,8 @@ You'll need to update 'path.cgi' so the URL points to your sever and the locatio
 
 This generates a really cool (and stand-alone) "zoom along the RF path" view, including another attempt at "clutter" height generation.
 
-***Try it out!*** 
-http://gbppr.ddns.net/cgi-bin/rf3d.cgilat1=44.526944&lon1=-88.043056&h1=7.62&name1=TX&lat2=44.501111&lon2=-87.947500&h2=4.57&name2=RX&freq=2.4670&k=1.33
+***Try it out!***
+
+http://gbppr.ddns.net/rf3d.cgilat1=44.526944&lon1=-88.043056&h1=7.62&name1=TX&lat2=44.501111&lon2=-87.947500&h2=4.57&name2=RX&freq=2.4670&k=1.33
 
 
