@@ -1,4 +1,4 @@
-#!/usr/bin/perl
+#!/usr/bin/env perl
 use strict;
 use warnings;
 use Getopt::Long qw(GetOptions);
@@ -22,6 +22,8 @@ my $clutter_mode    = 'auto';
 my $osm_enabled     = 1;
 my $tree_h          = 15.0;
 my $bldg_h          = 10.0;
+my $banner_title    = 'GBPPR Microwave RF Link 3D Viewer';
+my $logo_url        = '';
 my $cache_dir       = '/tmp/rf_tile_cache';
 
 my $is_cgi = defined $ENV{GATEWAY_INTERFACE};
@@ -40,8 +42,10 @@ if ($is_cgi) {
     $bldg_h       = num_param($q{bldg_h}) // 10.0;
     $clutter_mode = ($q{clutter} && $q{clutter} =~ /^none$/i) ? 'none' : 'auto';
     $osm_enabled  = (defined $q{osm} && $q{osm} eq '0') ? 0 : 1;
-    $name1        = clean_label($q{name1} // 'TX');
-    $name2        = clean_label($q{name2} // 'RX');
+    $name1        = clean_label($q{name1} // 'TX', 48);
+    $name2        = clean_label($q{name2} // 'RX', 48);
+    $banner_title = clean_label($q{title} // $banner_title, 96);
+    $logo_url     = clean_url($q{logo} // '');
 } else {
     GetOptions(
         'lat1=f'    => \$lat1,
@@ -58,10 +62,14 @@ if ($is_cgi) {
         'osm!'      => \$osm_enabled,
         'tree-h=f'  => \$tree_h,
         'bldg-h=f'  => \$bldg_h,
+        'title=s'   => \$banner_title,
+        'logo=s'    => \$logo_url,
         'cache=s'   => \$cache_dir,
-    ) or die "Usage: $0 --lat1 <lat> --lon1 <lon> --lat2 <lat> --lon2 <lon> [--h1 25 --h2 25 --freq 5.8]\n";
-    $name1 = clean_label($name1);
-    $name2 = clean_label($name2);
+    ) or die "Usage: $0 --lat1 <lat> --lon1 <lon> --lat2 <lat> --lon2 <lon> [--h1 25 --h2 25 --freq 5.8 --title 'My Link' --logo /logo.png]\n";
+    $name1        = clean_label($name1, 48);
+    $name2        = clean_label($name2, 48);
+    $banner_title = clean_label($banner_title, 96);
+    $logo_url     = clean_url($logo_url);
 }
 
 if (!defined $lat1 || !defined $lon1 || !defined $lat2 || !defined $lon2
@@ -76,9 +84,9 @@ if (!defined $lat1 || !defined $lon1 || !defined $lat2 || !defined $lon2
     die "Invalid or missing parameters.\n";
 }
 
-my $ua = LWP::UserAgent->new(timeout => 22, agent => 'RFLink3DViewer/1.6 (perl-cgi-rf-tool)');
+my $ua = LWP::UserAgent->new(timeout => 22, agent => 'RFLink3DViewer/1.8 (perl-cgi-rf-tool)');
 
-# Same-origin CGI endpoint for OSM buildings (Postpass -> VK Overpass -> overpass-api.de, cached on disk)
+# Same-origin CGI endpoint for OSM buildings
 if ($is_cgi && $q{fetch_osm}) {
     my ($dist_m) = link_metrics($lat1, $lon1, $lat2, $lon2);
     my $json = fetch_osm_cached($ua, $lat1, $lon1, $lat2, $lon2, $dist_m, $cache_dir);
@@ -100,34 +108,47 @@ my ($dist_m, $az1, $az2) = link_metrics($lat1, $lon1, $lat2, $lon2);
 my $lambda_m = C_GHZ_M / $freq_ghz;
 my $max_r1   = 0.5 * sqrt($lambda_m * $dist_m);
 
-my $j_name1  = js_str($name1);
-my $j_name2  = js_str($name2);
-my $h_name1  = html_esc($name1);
-my $h_name2  = html_esc($name2);
-my $cgi_self = $is_cgi ? js_str($ENV{SCRIPT_NAME} // 'rf3d.pl') : '';
+my $j_name1   = js_str($name1);
+my $j_name2   = js_str($name2);
+my $j_title   = js_str($banner_title);
+my $j_logo    = js_str($logo_url);
+my $h_name1   = html_esc($name1);
+my $h_name2   = html_esc($name2);
+my $h_banner  = html_esc($banner_title);
+my $cgi_self  = $is_cgi ? js_str($ENV{SCRIPT_NAME} // 'rf3d.cgi') : '';
 
-my $title_str = sprintf('%s to %s (%.2f km, %.2f GHz)', $h_name1, $h_name2, $dist_m / 1000.0, $freq_ghz);
+my $title_str = sprintf('%s - %s to %s (%.2f km)', $h_banner, $h_name1, $h_name2, $dist_m / 1000.0);
 my $hud_title = "$h_name1 &rarr; $h_name2";
-my $hud_meta  = sprintf(
-    'Distance: <b>%.2f km (%.2f mi)</b><br/>'
-  . 'Freq: <b>%.2f GHz</b> | Max F1 Radius: <b>%.1f m</b> | K=%.2f<br/>'
-  . '%s: %.0fm+%.0fm | %s: %.0fm+%.0fm | Az: %.1f&deg; / %.1f&deg;',
-    $dist_m / 1000.0, $dist_m * 0.000621371,
-    $freq_ghz, $max_r1, $k_factor,
-    $h_name1, $g1_m, $h1, $h_name2, $g2_m, $h2, $az1, $az2
-);
+
+my $logo_html;
+if (length $logo_url) {
+    my $h_logo = html_esc($logo_url);
+    $logo_html = qq{<img id="brandLogo" src="$h_logo" alt="Logo" />};
+} else {
+    $logo_html = <<'END_SVG';
+<svg id="brandSvg" viewBox="0 0 36 36" width="30" height="30" aria-hidden="true">
+  <rect width="36" height="36" rx="8" fill="#162235" stroke="#2f81f7" stroke-width="1.5"/>
+  <path d="M18 30 L13 22 L23 22 Z" fill="#58a6ff"/>
+  <line x1="18" y1="22" x2="18" y2="14" stroke="#e6edf3" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="18" cy="13" r="2.3" fill="#ff7b72"/>
+  <path d="M12.5 9.5 A8 8 0 0 1 23.5 9.5" fill="none" stroke="#7ee787" stroke-width="1.8" stroke-linecap="round"/>
+  <path d="M9.5 6.8 A12 12 0 0 1 26.5 6.8" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-linecap="round"/>
+</svg>
+END_SVG
+}
 
 my $link_json = sprintf(
     '{"lat1":%.7f,"lon1":%.7f,"g1":%.2f,"h1":%.2f,"name1":"%s",'
   . '"lat2":%.7f,"lon2":%.7f,"g2":%.2f,"h2":%.2f,"name2":"%s",'
-  . '"freqGhz":%.4f,"kFactor":%.5f,"distM":%.2f,"az1":%.2f,'
-  . '"clutterAuto":%s,"osmEnabled":%s,"treeH":%.1f,"bldgH":%.1f,"cgiUrl":"%s"}',
+  . '"freqGhz":%.4f,"kFactor":%.5f,"distM":%.2f,"az1":%.2f,"az2":%.2f,'
+  . '"clutterAuto":%s,"osmEnabled":%s,"treeH":%.1f,"bldgH":%.1f,'
+  . '"cgiUrl":"%s","bannerTitle":"%s","logoUrl":"%s"}',
     $lat1, $lon1, $g1_m, $h1, $j_name1,
     $lat2, $lon2, $g2_m, $h2, $j_name2,
-    $freq_ghz, $k_factor, $dist_m, $az1,
+    $freq_ghz, $k_factor, $dist_m, $az1, $az2,
     ($clutter_mode eq 'auto' ? 'true' : 'false'),
     ($osm_enabled ? 'true' : 'false'),
-    $tree_h, $bldg_h, $cgi_self
+    $tree_h, $bldg_h, $cgi_self, $j_title, $j_logo
 );
 
 my $clutter_chk = ($clutter_mode eq 'auto') ? 'checked' : '';
@@ -139,7 +160,7 @@ my $html = <<'END_HTML';
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>3D RF Path: __TITLE__</title>
+  <title>__TITLE__</title>
   <script>
     window.CESIUM_BASE_URL = 'https://cdn.jsdelivr.net/npm/cesium@1.146.0/Build/Cesium/';
     window.__rfBootErr = null;
@@ -160,18 +181,43 @@ my $html = <<'END_HTML';
   <script src="https://cdn.jsdelivr.net/npm/cesium@1.146.0/Build/Cesium/Cesium.js"
           onerror="showBootErr('Failed to load Cesium.js from cdn.jsdelivr.net.')"></script>
   <style>
-    html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0d1117; font-family: system-ui, -apple-system, sans-serif; }
+    html, body { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0d1117; font-family: system-ui, -apple-system, sans-serif; }
+    #topBar {
+      position: fixed; top: 0; left: 0; right: 0; height: 48px; z-index: 30;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 16px; box-sizing: border-box;
+      background: linear-gradient(90deg, #0f1622 0%, #162133 100%);
+      border-bottom: 2px solid #2f81f7; color: #f0f6fc;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.45);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    #brandLogo { max-height: 32px; max-width: 140px; object-fit: contain; border-radius: 4px; }
+    #brandTitle { font-size: 16px; font-weight: 700; letter-spacing: 0.2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #topRightSummary { font-size: 12px; color: #b8c4d0; white-space: nowrap; margin-left: 16px; }
+    #cesiumContainer { position: absolute; top: 48px; left: 0; right: 0; bottom: 0; width: 100%; height: calc(100% - 48px); }
     #hud {
-      position: absolute; top: 12px; left: 12px; z-index: 20;
+      position: absolute; top: 60px; left: 12px; z-index: 20;
       background: rgba(15, 20, 28, 0.88); color: #eef2f6;
       border: 1px solid rgba(255,255,255,0.16); border-radius: 10px;
-      padding: 12px 14px; max-width: 420px; backdrop-filter: blur(6px);
+      padding: 12px 14px; max-width: 440px; backdrop-filter: blur(6px);
       box-shadow: 0 6px 24px rgba(0,0,0,0.45); font-size: 13px;
     }
     #hud h1 { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: #fff; }
-    .meta { color: #b8c4d0; line-height: 1.45; margin-bottom: 8px; }
+    #hudMeta { color: #b8c4d0; line-height: 1.45; margin-bottom: 8px; }
     #clutterStatus { font-size: 12px; color: #7ee787; margin-bottom: 8px; line-height: 1.35; }
     #errBox { display: none; font-size: 12px; color: #ffdcd7; background: rgba(180,30,30,0.55); border: 1px solid #f85149; border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; word-break: break-word; }
+    .param-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+      margin-bottom: 10px; padding: 8px; border-radius: 8px;
+      background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10);
+    }
+    .param-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: #9fb0c2; font-weight: 600; }
+    .param-grid input {
+      width: 100%; box-sizing: border-box; padding: 4px 6px; border-radius: 5px;
+      border: 1px solid rgba(255,255,255,0.22); background: #0f1620; color: #fff;
+      font-size: 13px; font-weight: 600;
+    }
+    .param-grid input:focus { outline: none; border-color: #58a6ff; }
     .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     button {
       background: #1f6feb; color: #fff; border: none; border-radius: 6px;
@@ -180,24 +226,49 @@ my $html = <<'END_HTML';
     button:hover { background: #388bfd; }
     button.sec { background: #2d3748; }
     button.sec:hover { background: #4a5568; }
+    button.save { background: #238636; }
+    button.save:hover { background: #2ea043; }
     .slider-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
     .slider-row input[type=range] { flex: 1; }
     .toggles { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: #cbd5e1; }
     .toggles label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+    @media (max-width: 720px) { #topRightSummary { display: none; } }
   </style>
 </head>
 <body>
+  <header id="topBar">
+    <div class="brand">
+      __LOGO_HTML__
+      <div id="brandTitle">__BANNER_TITLE__</div>
+    </div>
+    <div id="topRightSummary"></div>
+  </header>
+
   <div id="cesiumContainer"></div>
+
   <div id="hud">
     <h1>__HUD_TITLE__</h1>
     <div id="errBox"></div>
-    <div class="meta">__HUD_META__</div>
+    <div id="hudMeta"></div>
     <div id="clutterStatus">Step 1/4: Checking CesiumJS...</div>
+    <div class="param-grid">
+      <label>Freq (GHz)
+        <input id="inFreq" type="number" step="0.1" min="0.1" max="100" />
+      </label>
+      <label>TX H (m)
+        <input id="inH1" type="number" step="1" min="1" max="600" />
+      </label>
+      <label>RX H (m)
+        <input id="inH2" type="number" step="1" min="1" max="600" />
+      </label>
+    </div>
     <div class="btns">
       <button id="btnFly">&#9654; Fly Along Path</button>
       <button id="btnTx" class="sec">TX View</button>
       <button id="btnRx" class="sec">RX View</button>
       <button id="btnOver" class="sec">Overview</button>
+      <button id="btnReset" class="sec">Reset</button>
+      <button id="btnSave" class="save">&#128247; Save JPEG</button>
     </div>
     <div class="slider-row">
       <span>Pos:</span>
@@ -215,7 +286,9 @@ my $html = <<'END_HTML';
 
 <script>
 (function () {
-  var statusEl = document.getElementById('clutterStatus');
+  var statusEl   = document.getElementById('clutterStatus');
+  var metaEl     = document.getElementById('hudMeta');
+  var topRightEl = document.getElementById('topRightSummary');
   if (window.__rfBootErr) showBootErr(window.__rfBootErr);
   if (window.location.protocol === 'file:') {
     showBootErr('Opened via file:// -- browsers block WebWorkers from file://. Serve with "python3 -m http.server 8000" and open http://localhost:8000/...');
@@ -227,6 +300,43 @@ my $html = <<'END_HTML';
   }
 
   var LINK = __LINK_JSON__;
+  var INIT_PARAMS = { freqGhz: LINK.freqGhz, h1: LINK.h1, h2: LINK.h2 };
+
+  // Preload CORS-safe copy of external logo (if any) so JPEG export stays untainted
+  var corsLogoImg = null;
+  if (LINK.logoUrl) {
+    var li = new Image();
+    li.crossOrigin = 'anonymous';
+    li.onload = function () { corsLogoImg = li; };
+    li.onerror = function () { corsLogoImg = null; };
+    li.src = LINK.logoUrl;
+  }
+
+  var inFreq = document.getElementById('inFreq');
+  var inH1   = document.getElementById('inH1');
+  var inH2   = document.getElementById('inH2');
+  inFreq.value = LINK.freqGhz;
+  inH1.value   = LINK.h1;
+  inH2.value   = LINK.h2;
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function updateMetaBanner() {
+    var lam = 0.299792458 / LINK.freqGhz;
+    var maxR1 = 0.5 * Math.sqrt(lam * LINK.distM);
+    metaEl.innerHTML =
+      'Distance: <b>' + (LINK.distM / 1000).toFixed(2) + ' km (' + (LINK.distM * 0.000621371).toFixed(2) + ' mi)</b><br/>'
+      + 'Freq: <b>' + LINK.freqGhz.toFixed(2) + ' GHz</b> | Max F1 Radius: <b>' + maxR1.toFixed(1) + ' m</b> | K=' + LINK.kFactor.toFixed(2) + '<br/>'
+      + escHtml(LINK.name1) + ': ' + LINK.g1.toFixed(0) + 'm+' + LINK.h1.toFixed(0) + 'm | '
+      + escHtml(LINK.name2) + ': ' + LINK.g2.toFixed(0) + 'm+' + LINK.h2.toFixed(0) + 'm | '
+      + 'Az: ' + LINK.az1.toFixed(1) + '&deg; / ' + LINK.az2.toFixed(1) + '&deg;';
+    topRightEl.textContent =
+      LINK.name1 + ' -> ' + LINK.name2 + ' | ' + (LINK.distM / 1000).toFixed(2) + ' km | '
+      + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + maxR1.toFixed(1) + 'm';
+  }
+  updateMetaBanner();
 
   // 1. Tile Loaders (AWS Terrarium DEM + Esri Satellite RGB)
   var demCache = new Map();
@@ -312,6 +422,9 @@ my $html = <<'END_HTML';
         })
       ),
       terrainProvider: terrariumProvider,
+      contextOptions: {
+        webgl: { preserveDrawingBuffer: true }
+      },
       baseLayerPicker: false,
       geocoder: false,
       homeButton: false,
@@ -330,10 +443,9 @@ my $html = <<'END_HTML';
 
   statusEl.textContent = 'Step 3/4: Building RF beam & Fresnel tubes...';
 
-  // 2. Great-circle + K-factor Ray + Fresnel Meshes
+  // 2. Great-circle + K-factor Ray + Dynamic Fresnel Meshes
   var RAD = Math.PI / 180;
   var R_EARTH = 6371000.0;
-  var LAMBDA = 0.299792458 / LINK.freqGhz;
   var SLICES = 48;
   var SIDES = 20;
 
@@ -342,8 +454,11 @@ my $html = <<'END_HTML';
   var aGC = Math.pow(Math.sin((la2 - la1) / 2), 2) + Math.cos(la1) * Math.cos(la2) * Math.pow(Math.sin((lo2 - lo1) / 2), 2);
   var dGC = 2 * Math.atan2(Math.sqrt(aGC), Math.sqrt(1 - aGC));
   var sinD = Math.sin(dGC);
+
+  var LAMBDA = 0.299792458 / LINK.freqGhz;
   var txAlt = LINK.g1 + LINK.h1;
   var rxAlt = LINK.g2 + LINK.h2;
+  var samples = [];
 
   function pathSample(f) {
     var lat, lon;
@@ -372,10 +487,16 @@ my $html = <<'END_HTML';
     return Math.atan2(Math.sin(o2 - o1) * Math.cos(a2), Math.cos(a1) * Math.sin(a2) - Math.sin(a1) * Math.cos(a2) * Math.cos(o2 - o1));
   }
 
-  var samples = [];
-  for (var si = 0; si <= SLICES; si++) samples.push(pathSample(si / SLICES));
+  function recomputeSamples() {
+    LAMBDA = 0.299792458 / LINK.freqGhz;
+    txAlt  = LINK.g1 + LINK.h1;
+    rxAlt  = LINK.g2 + LINK.h2;
+    samples = [];
+    for (var si = 0; si <= SLICES; si++) samples.push(pathSample(si / SLICES));
+  }
+  recomputeSamples();
 
-  function buildFresnelMesh(scale, color) {
+  function buildFresnelMesh(scale, color, show) {
     var positions = new Float64Array((SLICES + 1) * SIDES * 3);
     var indices = new Uint16Array(SLICES * SIDES * 6);
     var ringLines = [];
@@ -435,23 +556,34 @@ my $html = <<'END_HTML';
         translucent: true,
         renderState: { cull: { enabled: false } }
       }),
+      show: show,
       asynchronous: false
     }));
     return { prim: prim, ringLines: ringLines };
   }
 
-  var f100 = buildFresnelMesh(1.0, Cesium.Color.DODGERBLUE.withAlpha(0.24));
-  var f60  = buildFresnelMesh(0.6, Cesium.Color.ORANGE.withAlpha(0.32));
-
+  var f100 = null, f60 = null;
   var ringCollection = viewer.scene.primitives.add(new Cesium.PolylineCollection());
-  f100.ringLines.forEach(function (pts) {
-    ringCollection.add({ positions: pts, width: 1.0, material: Cesium.Material.fromType('Color', { color: Cesium.Color.LIGHTSKYBLUE.withAlpha(0.45) }) });
-  });
-  f60.ringLines.forEach(function (pts) {
-    ringCollection.add({ positions: pts, width: 1.0, material: Cesium.Material.fromType('Color', { color: Cesium.Color.GOLD.withAlpha(0.55) }) });
-  });
 
-  viewer.entities.add({
+  function rebuildFresnelPrimitives() {
+    if (f100 && f100.prim) viewer.scene.primitives.remove(f100.prim);
+    if (f60  && f60.prim)  viewer.scene.primitives.remove(f60.prim);
+    ringCollection.removeAll();
+
+    f100 = buildFresnelMesh(1.0, Cesium.Color.DODGERBLUE.withAlpha(0.24), document.getElementById('chk100').checked);
+    f60  = buildFresnelMesh(0.6, Cesium.Color.ORANGE.withAlpha(0.32),     document.getElementById('chk60').checked);
+
+    f100.ringLines.forEach(function (pts) {
+      ringCollection.add({ positions: pts, width: 1.0, material: Cesium.Material.fromType('Color', { color: Cesium.Color.LIGHTSKYBLUE.withAlpha(0.45) }) });
+    });
+    f60.ringLines.forEach(function (pts) {
+      ringCollection.add({ positions: pts, width: 1.0, material: Cesium.Material.fromType('Color', { color: Cesium.Color.GOLD.withAlpha(0.55) }) });
+    });
+    ringCollection.show = document.getElementById('chkRings').checked;
+  }
+  rebuildFresnelPrimitives();
+
+  var losEntity = viewer.entities.add({
     name: 'LOS Beam',
     polyline: {
       positions: samples.map(function (s) { return Cesium.Cartesian3.fromDegrees(s.lon, s.lat, s.alt); }),
@@ -460,8 +592,8 @@ my $html = <<'END_HTML';
     }
   });
 
-  function addTower(lat, lon, g, h, name, col) {
-    viewer.entities.add({
+  function createTower(lat, lon, g, h, name, col) {
+    var lineEnt = viewer.entities.add({
       name: name + ' (' + h + 'm AGL)',
       polyline: {
         positions: [ Cesium.Cartesian3.fromDegrees(lon, lat, g - 5), Cesium.Cartesian3.fromDegrees(lon, lat, g + h) ],
@@ -469,7 +601,7 @@ my $html = <<'END_HTML';
         material: col
       }
     });
-    viewer.entities.add({
+    var topEnt = viewer.entities.add({
       name: name,
       position: Cesium.Cartesian3.fromDegrees(lon, lat, g + h),
       point: { pixelSize: 10, color: col, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
@@ -483,9 +615,30 @@ my $html = <<'END_HTML';
         style: Cesium.LabelStyle.FILL_AND_OUTLINE
       }
     });
+    return { lineEnt: lineEnt, topEnt: topEnt };
   }
-  addTower(LINK.lat1, LINK.lon1, LINK.g1, LINK.h1, LINK.name1, Cesium.Color.LIMEGREEN);
-  addTower(LINK.lat2, LINK.lon2, LINK.g2, LINK.h2, LINK.name2, Cesium.Color.DEEPSKYBLUE);
+  var txTower = createTower(LINK.lat1, LINK.lon1, LINK.g1, LINK.h1, LINK.name1, Cesium.Color.LIMEGREEN);
+  var rxTower = createTower(LINK.lat2, LINK.lon2, LINK.g2, LINK.h2, LINK.name2, Cesium.Color.DEEPSKYBLUE);
+
+  function updateTowersAndBeamEntities() {
+    losEntity.polyline.positions = samples.map(function (s) { return Cesium.Cartesian3.fromDegrees(s.lon, s.lat, s.alt); });
+
+    txTower.lineEnt.name = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm AGL)';
+    txTower.lineEnt.polyline.positions = [
+      Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 - 5),
+      Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 + LINK.h1)
+    ];
+    txTower.topEnt.position   = Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 + LINK.h1);
+    txTower.topEnt.label.text = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm)';
+
+    rxTower.lineEnt.name = LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm AGL)';
+    rxTower.lineEnt.polyline.positions = [
+      Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 - 5),
+      Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 + LINK.h2)
+    ];
+    rxTower.topEnt.position   = Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 + LINK.h2);
+    rxTower.topEnt.label.text = LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm)';
+  }
 
   // 3. Shared Geometry & Clutter Helpers
   function latLonToGlobalPx(lat, lon, z) {
@@ -536,7 +689,10 @@ my $html = <<'END_HTML';
   // 4. OpenStreetMap 3D Buildings (Geofabrik Postpass GeoJSON + Overpass Fallback)
   var osmPrimitive = null;
   var osmBuilt = false;
+  var osmSrcName = 'OSM';
+  var osmOk = false;
   var osmBldgBoxes = [];
+  var osmRecords   = [];
 
   function parseOsmHeight(tags) {
     if (!tags) return { h: LINK.bldgH, src: 'default' };
@@ -612,9 +768,7 @@ my $html = <<'END_HTML';
       clearTimeout(timer);
       if (!resp.ok) return { json: null, err: 'HTTP ' + resp.status };
       var txt = await resp.text();
-      if (!txt || txt.trim().charAt(0) !== '{') {
-        return { json: null, err: 'Non-JSON response' };
-      }
+      if (!txt || txt.trim().charAt(0) !== '{') return { json: null, err: 'Non-JSON response' };
       return { json: JSON.parse(txt), err: null };
     } catch (e) {
       clearTimeout(timer);
@@ -682,16 +836,36 @@ my $html = <<'END_HTML';
     return { json: null, src: null, err: lastErr };
   }
 
+  function formatOsmDesc(rec, severity) {
+    return 'Height: <b>' + rec.h.toFixed(1) + ' m</b> (' + rec.hSrc + ')<br/>'
+         + 'Roof AMSL: <b>' + rec.topElev.toFixed(1) + ' m</b><br/>'
+         + 'Building tag: ' + rec.bType + '<br/>'
+         + 'Fresnel status: <b>' + (severity === 2 ? 'INTRUDES 60% F1' : severity === 1 ? 'INTRUDES 100% F1' : 'Clear') + '</b>';
+  }
+
+  function evalRecordSeverity(testPts, topElev) {
+    var worst = 0;
+    for (var i = 0; i < testPts.length; i++) {
+      var w = checkFresnelProximity(testPts[i].lat, testPts[i].lon, topElev);
+      if (w.severity > worst) {
+        worst = w.severity;
+        if (worst === 2) break;
+      }
+    }
+    return worst;
+  }
+
   async function fetchAndBuildOsmBuildings(demZ) {
-    if (osmBuilt) return { count: osmBldgBoxes.length, hit60: 0, hit100: 0, ok: true };
+    if (osmBuilt) return { ok: osmOk, err: null };
     osmBuilt = true;
 
     var res = await fetchOsmData();
-    if (!res.json) return { count: 0, hit60: 0, hit100: 0, ok: false, err: res.err };
+    if (!res.json) { osmOk = false; return { ok: false, err: res.err }; }
 
+    osmOk = true;
+    osmSrcName = res.src || 'OSM';
     var bldgs = normalizeOsmFeatures(res.json);
     var instances = [];
-    var hit60 = 0, hit100 = 0;
 
     for (var bi = 0; bi < bldgs.length; bi++) {
       var b = bldgs[bi];
@@ -724,7 +898,9 @@ my $html = <<'END_HTML';
 
       var minG = 1e9, maxG = -1e9, sumG = 0, gCnt = 0;
       var sampleStep = Math.max(1, Math.floor(pts.length / 4));
+      var testPts = [{ lat: cLat, lon: cLon }];
       for (var vi = 0; vi < pts.length; vi += sampleStep) {
+        testPts.push({ lat: pts[vi].lat, lon: pts[vi].lon });
         var ge = await sampleDemJS(demZ, pts[vi].lat, pts[vi].lon);
         if (ge < minG) minG = ge; if (ge > maxG) maxG = ge;
         sumG += ge; gCnt++;
@@ -754,27 +930,25 @@ my $html = <<'END_HTML';
 
       osmBldgBoxes.push([minLat, maxLat, minLon, maxLon]);
 
-      var worst = checkFresnelProximity(cLat, cLon, topElev);
-      for (var wi = 0; wi < pts.length; wi += sampleStep) {
-        var wv = checkFresnelProximity(pts[wi].lat, pts[wi].lon, topElev);
-        if (wv.severity > worst.severity || (wv.severity === worst.severity && wv.clearanceM < worst.clearanceM)) worst = wv;
-      }
-      if (worst.severity === 2) hit60++;
-      else if (worst.severity === 1) hit100++;
-
-      var col = (worst.severity === 2) ? Cesium.Color.CRIMSON
-              : (worst.severity === 1) ? Cesium.Color.DARKORANGE
-              : Cesium.Color.fromBytes(186, 196, 208, 255);
-
       var bTitle = (b.tags && b.tags.name) ? b.tags.name : ('OSM Building #' + b.id);
-      var bDesc = 'Height: <b>' + hInfo.h.toFixed(1) + ' m</b> (' + hInfo.src + ')<br/>'
-                + 'Roof AMSL: <b>' + topElev.toFixed(1) + ' m</b><br/>'
-                + 'Building tag: ' + ((b.tags && b.tags.building) ? b.tags.building : 'yes') + '<br/>'
-                + 'Fresnel status: <b>' + (worst.severity === 2 ? 'INTRUDES 60% F1' : worst.severity === 1 ? 'INTRUDES 100% F1' : 'Clear') + '</b>';
+      var bType  = (b.tags && b.tags.building) ? b.tags.building : 'yes';
+      var idObj  = { isOsmBldg: true, name: bTitle, desc: '' };
+      var rec    = {
+        idObj: idObj, testPts: testPts, topElev: topElev,
+        h: hInfo.h, hSrc: hInfo.src, bType: bType
+      };
+
+      var worstSev = evalRecordSeverity(rec.testPts, rec.topElev);
+      idObj.desc = formatOsmDesc(rec, worstSev);
+      osmRecords.push(rec);
+
+      var col = (worstSev === 2) ? Cesium.Color.CRIMSON
+              : (worstSev === 1) ? Cesium.Color.DARKORANGE
+              : Cesium.Color.fromBytes(186, 196, 208, 255);
 
       instances.push(new Cesium.GeometryInstance({
         geometry: builtGeom,
-        id: { isOsmBldg: true, name: bTitle, desc: bDesc },
+        id: idObj,
         attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(col) }
       }));
     }
@@ -787,7 +961,7 @@ my $html = <<'END_HTML';
         appearance: new Cesium.PerInstanceColorAppearance({ closed: true, translucent: false })
       }));
     }
-    return { count: instances.length, hit60: hit60, hit100: hit100, ok: true, src: res.src };
+    return { ok: true };
   }
 
   var clickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
@@ -799,8 +973,10 @@ my $html = <<'END_HTML';
   }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
   // 5. Satellite Trees + Unmapped Urban Fallback
-  var clutterPrimitives = [];
+  var treePrimitive = null, fbBldgPrimitive = null;
+  var treeRecords   = [],   fbBldgRecords   = [];
   var satClutterBuilt = false;
+  var osmLastErr = '';
 
   async function classifySatPatchJS(z, lat, lon, slope) {
     var gp = latLonToGlobalPx(lat, lon, z);
@@ -856,6 +1032,86 @@ my $html = <<'END_HTML';
     return s - Math.floor(s);
   }
 
+  function recolorAllClutterAndUpdateStatus() {
+    var hit60 = 0, hit100 = 0;
+
+    if (osmRecords.length) {
+      var osmReady = (osmPrimitive && osmPrimitive.ready);
+      for (var i = 0; i < osmRecords.length; i++) {
+        var rec = osmRecords[i];
+        var sev = evalRecordSeverity(rec.testPts, rec.topElev);
+        if (sev === 2) hit60++; else if (sev === 1) hit100++;
+        rec.idObj.desc = formatOsmDesc(rec, sev);
+        if (osmReady) {
+          var attr = osmPrimitive.getGeometryInstanceAttributes(rec.idObj);
+          if (attr) {
+            var col = (sev === 2) ? Cesium.Color.CRIMSON
+                    : (sev === 1) ? Cesium.Color.DARKORANGE
+                    : Cesium.Color.fromBytes(186, 196, 208, 255);
+            attr.color = Cesium.ColorGeometryInstanceAttribute.toValue(col, attr.color);
+          }
+        }
+      }
+    }
+
+    if (treeRecords.length) {
+      var treeReady = (treePrimitive && treePrimitive.ready);
+      for (var ti = 0; ti < treeRecords.length; ti++) {
+        var tr = treeRecords[ti];
+        var tsev = checkFresnelProximity(tr.lat, tr.lon, tr.topElev).severity;
+        if (tsev === 2) hit60++; else if (tsev === 1) hit100++;
+        if (treeReady) {
+          var tattr = treePrimitive.getGeometryInstanceAttributes(tr.idObj);
+          if (tattr) {
+            var tcol = (tsev === 2) ? Cesium.Color.RED
+                     : (tsev === 1) ? Cesium.Color.ORANGE
+                     : tr.baseColor;
+            tattr.color = Cesium.ColorGeometryInstanceAttribute.toValue(tcol, tattr.color);
+          }
+        }
+      }
+    }
+
+    if (fbBldgRecords.length) {
+      var fbReady = (fbBldgPrimitive && fbBldgPrimitive.ready);
+      for (var fi = 0; fi < fbBldgRecords.length; fi++) {
+        var fr = fbBldgRecords[fi];
+        var fsev = checkFresnelProximity(fr.lat, fr.lon, fr.topElev).severity;
+        if (fsev === 2) hit60++; else if (fsev === 1) hit100++;
+        if (fbReady) {
+          var fattr = fbBldgPrimitive.getGeometryInstanceAttributes(fr.idObj);
+          if (fattr) {
+            var fcol = (fsev === 2) ? Cesium.Color.CRIMSON
+                     : (fsev === 1) ? Cesium.Color.DARKORANGE
+                     : Cesium.Color.fromBytes(130, 142, 156, 255);
+            fattr.color = Cesium.ColorGeometryInstanceAttribute.toValue(fcol, fattr.color);
+          }
+        }
+      }
+    }
+
+    var parts = [];
+    if (LINK.osmEnabled) {
+      parts.push(osmOk ? (osmSrcName + ': ' + osmRecords.length + ' bldgs') : ('OSM unavailable (' + (osmLastErr || 'fallback') + ')'));
+    }
+    if (LINK.clutterAuto) {
+      var s = 'Sat: ' + treeRecords.length + ' trees';
+      if (fbBldgRecords.length > 0) s += ', ' + fbBldgRecords.length + ' est. bldgs';
+      parts.push(s);
+    }
+    if (hit60 > 0) {
+      parts.push(hit60 + ' in 60% F1 (red)');
+      statusEl.style.color = '#ff7b72';
+    } else if (hit100 > 0) {
+      parts.push(hit100 + ' in 100% F1 (orange)');
+      statusEl.style.color = '#f0883e';
+    } else {
+      parts.push('Clear of Fresnel zone');
+      statusEl.style.color = '#7ee787';
+    }
+    statusEl.textContent = parts.join(' | ');
+  }
+
   async function runClutterPipeline() {
     var distKm = LINK.distM / 1000.0;
     var demZ = (distKm > 60) ? 12 : (distKm > 25) ? 13 : 14;
@@ -872,13 +1128,12 @@ my $html = <<'END_HTML';
     }
     await Promise.all(demPre);
 
-    var osmRes = { count: 0, hit60: 0, hit100: 0, ok: false };
-    if (LINK.osmEnabled) {
-      osmRes = await fetchAndBuildOsmBuildings(demZ);
+    if (LINK.osmEnabled && !osmBuilt) {
+      var osmRes = await fetchAndBuildOsmBuildings(demZ);
+      if (!osmRes.ok) osmLastErr = osmRes.err || 'fallback';
     }
 
-    var treeCount = 0, fbBldgCount = 0, satHit60 = 0, satHit100 = 0;
-    if (LINK.clutterAuto) {
+    if (LINK.clutterAuto && !satClutterBuilt) {
       satClutterBuilt = true;
       statusEl.textContent = 'Scanning satellite vegetation along corridor...';
       var satPre = [];
@@ -921,13 +1176,11 @@ my $html = <<'END_HTML';
           if (!det) continue;
 
           if (hasOsmBuildingNear(clat, clon, 0.00018)) continue;
-          if (det.cls === 'urban' && osmRes.ok && osmRes.count > 0 && hasOsmBuildingNear(clat, clon, 0.0005)) continue;
+          if (det.cls === 'urban' && osmOk && osmRecords.length > 0 && hasOsmBuildingNear(clat, clon, 0.0005)) continue;
 
           var gElev = await sampleDemJS(demZ, clat, clon);
           var topElev = gElev + det.h;
           var prox = checkFresnelProximity(clat, clon, topElev);
-          if (prox.severity === 2) satHit60++;
-          else if (prox.severity === 1) satHit100++;
 
           var basePos = Cesium.Cartesian3.fromDegrees(clon, clat, gElev);
           var mat = Cesium.Transforms.eastNorthUpToFixedFrame(basePos);
@@ -936,26 +1189,31 @@ my $html = <<'END_HTML';
           if (det.cls === 'urban') {
             var bw = 13 + rnd * 8, bd = 13 + hash01(lane, ci) * 8;
             Cesium.Matrix4.multiplyByMatrix3(mat, Cesium.Matrix3.fromRotationZ(az + rnd * 0.4), mat);
+            var idFb = { k: 'fb_' + fbBldgRecords.length };
             var bcol = (prox.severity === 2) ? Cesium.Color.CRIMSON
                      : (prox.severity === 1) ? Cesium.Color.DARKORANGE
                      : Cesium.Color.fromBytes(130, 142, 156, 255);
+            fbBldgRecords.push({ idObj: idFb, lat: clat, lon: clon, topElev: topElev });
             fbBldgInstances.push(new Cesium.GeometryInstance({
               geometry: Cesium.BoxGeometry.fromDimensions({
                 dimensions: new Cesium.Cartesian3(bw, bd, det.h + 2.0),
                 vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT
               }),
+              id: idFb,
               modelMatrix: mat,
               attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(bcol) }
             }));
-            fbBldgCount++;
           } else {
             var rad = (det.cls === 'forest' ? 7.5 : 5.0) + rnd * 4.5;
             var hVar = det.h * (0.85 + rnd * 0.3);
+            var baseCol = (det.cls === 'forest')
+              ? Cesium.Color.fromBytes(34 + Math.floor(rnd * 20), 108 + Math.floor(rnd * 30), 46, 255)
+              : Cesium.Color.fromBytes(95, 138 + Math.floor(rnd * 20), 62, 255);
             var tcol = (prox.severity === 2) ? Cesium.Color.RED
                      : (prox.severity === 1) ? Cesium.Color.ORANGE
-                     : (det.cls === 'forest')
-                         ? Cesium.Color.fromBytes(34 + Math.floor(rnd * 20), 108 + Math.floor(rnd * 30), 46, 255)
-                         : Cesium.Color.fromBytes(95, 138 + Math.floor(rnd * 20), 62, 255);
+                     : baseCol;
+            var idTr = { k: 'tr_' + treeRecords.length };
+            treeRecords.push({ idObj: idTr, lat: clat, lon: clon, topElev: gElev + hVar, baseColor: baseCol });
             treeInstances.push(new Cesium.GeometryInstance({
               geometry: new Cesium.CylinderGeometry({
                 length: hVar + 2.0,
@@ -964,56 +1222,212 @@ my $html = <<'END_HTML';
                 slices: 7,
                 vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT
               }),
+              id: idTr,
               modelMatrix: mat,
               attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(tcol) }
             }));
-            treeCount++;
           }
         }
       }
 
       var showSat = document.getElementById('chkClutter').checked;
       if (treeInstances.length) {
-        clutterPrimitives.push(viewer.scene.primitives.add(new Cesium.Primitive({
+        treePrimitive = viewer.scene.primitives.add(new Cesium.Primitive({
           geometryInstances: treeInstances,
+          asynchronous: false,
           appearance: new Cesium.PerInstanceColorAppearance({ translucent: false, closed: true }),
           show: showSat
-        })));
+        }));
       }
       if (fbBldgInstances.length) {
-        clutterPrimitives.push(viewer.scene.primitives.add(new Cesium.Primitive({
+        fbBldgPrimitive = viewer.scene.primitives.add(new Cesium.Primitive({
           geometryInstances: fbBldgInstances,
+          asynchronous: false,
           appearance: new Cesium.PerInstanceColorAppearance({ translucent: false, closed: true }),
           show: showSat
-        })));
+        }));
       }
     }
 
-    var total60  = osmRes.hit60  + satHit60;
-    var total100 = osmRes.hit100 + satHit100;
-    var parts = [];
-    if (LINK.osmEnabled) {
-      parts.push(osmRes.ok ? ((osmRes.src || 'OSM') + ': ' + osmRes.count + ' bldgs') : ('OSM unavailable (' + (osmRes.err || 'fallback') + ')'));
-    }
-    if (LINK.clutterAuto) {
-      var s = 'Sat: ' + treeCount + ' trees';
-      if (fbBldgCount > 0) s += ', ' + fbBldgCount + ' est. bldgs';
-      parts.push(s);
-    }
-    if (total60 > 0) {
-      parts.push(total60 + ' in 60% F1 (red)');
-      statusEl.style.color = '#ff7b72';
-    } else if (total100 > 0) {
-      parts.push(total100 + ' in 100% F1 (orange)');
-      statusEl.style.color = '#f0883e';
-    } else {
-      parts.push('Clear of Fresnel zone');
-      statusEl.style.color = '#7ee787';
-    }
-    statusEl.textContent = parts.join(' | ');
+    recolorAllClutterAndUpdateStatus();
   }
 
-  // 6. Camera Controls
+  // 6. Save Current 3D View as Report-Ready JPEG
+  function drawDefaultCanvasIcon(ctx, x, y, size) {
+    ctx.save();
+    ctx.fillStyle = '#162235';
+    ctx.strokeStyle = '#2f81f7';
+    ctx.lineWidth = Math.max(1.5, size * 0.05);
+    ctx.beginPath();
+    ctx.rect(x, y, size, size);
+    ctx.fill();
+    ctx.stroke();
+
+    // Tower triangle + antenna + waves
+    ctx.fillStyle = '#58a6ff';
+    ctx.beginPath();
+    ctx.moveTo(x + size * 0.50, y + size * 0.84);
+    ctx.lineTo(x + size * 0.34, y + size * 0.60);
+    ctx.lineTo(x + size * 0.66, y + size * 0.60);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#e6edf3';
+    ctx.lineWidth = Math.max(1.5, size * 0.06);
+    ctx.beginPath();
+    ctx.moveTo(x + size * 0.50, y + size * 0.60);
+    ctx.lineTo(x + size * 0.50, y + size * 0.38);
+    ctx.stroke();
+
+    ctx.fillStyle = '#ff7b72';
+    ctx.beginPath();
+    ctx.arc(x + size * 0.50, y + size * 0.36, size * 0.07, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = '#7ee787';
+    ctx.beginPath();
+    ctx.arc(x + size * 0.50, y + size * 0.36, size * 0.22, -Math.PI * 0.78, -Math.PI * 0.22);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function saveScreenJpeg() {
+    var btn = document.getElementById('btnSave');
+    var oldHtml = btn.innerHTML;
+    btn.textContent = 'Saving...';
+    try {
+      viewer.render();
+      var glCanvas = viewer.scene.canvas;
+      var w = glCanvas.width;
+      var h = glCanvas.height;
+      var dpr = w / (glCanvas.clientWidth || w);
+      var barH = Math.max(46, Math.round(48 * dpr));
+
+      var out = document.createElement('canvas');
+      out.width = w;
+      out.height = h + barH;
+      var ctx = out.getContext('2d');
+
+      // Top header bar
+      var grad = ctx.createLinearGradient(0, 0, w, 0);
+      grad.addColorStop(0, '#0f1622');
+      grad.addColorStop(1, '#162133');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, barH);
+      ctx.fillStyle = '#2f81f7';
+      ctx.fillRect(0, barH - Math.max(2, Math.round(2 * dpr)), w, Math.max(2, Math.round(2 * dpr)));
+
+      // Draw current 3D scene
+      ctx.drawImage(glCanvas, 0, barH);
+
+      // Logo + Title on left of header
+      var curX = Math.round(14 * dpr);
+      var iconH = Math.round(30 * dpr);
+      var iconY = Math.round((barH - iconH) / 2);
+      if (corsLogoImg && corsLogoImg.naturalWidth > 0) {
+        var lw = Math.round(iconH * (corsLogoImg.naturalWidth / corsLogoImg.naturalHeight));
+        ctx.drawImage(corsLogoImg, curX, iconY, lw, iconH);
+        curX += lw + Math.round(10 * dpr);
+      } else {
+        drawDefaultCanvasIcon(ctx, curX, iconY, iconH);
+        curX += iconH + Math.round(10 * dpr);
+      }
+
+      ctx.fillStyle = '#f0f6fc';
+      ctx.font = 'bold ' + Math.round(16 * dpr) + 'px system-ui, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(LINK.bannerTitle, curX, Math.round(barH / 2));
+
+      // Link summary on right of header
+      var lam = 0.299792458 / LINK.freqGhz;
+      var maxR1 = 0.5 * Math.sqrt(lam * LINK.distM);
+      var summary = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm) -> ' + LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm) | '
+                  + (LINK.distM / 1000).toFixed(2) + ' km | ' + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + maxR1.toFixed(1) + 'm';
+      ctx.fillStyle = '#b8c4d0';
+      ctx.font = Math.round(12 * dpr) + 'px system-ui, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(summary, w - Math.round(14 * dpr), Math.round(barH / 2));
+      ctx.textAlign = 'left';
+
+      // Status badge in bottom-left of exported JPEG
+      var st = statusEl.textContent || '';
+      if (st) {
+        ctx.font = 'bold ' + Math.round(12 * dpr) + 'px system-ui, sans-serif';
+        var tw = ctx.measureText(st).width;
+        var padX = Math.round(10 * dpr);
+        var boxH = Math.round(24 * dpr);
+        var bx = Math.round(12 * dpr);
+        var by = barH + h - boxH - Math.round(12 * dpr);
+        ctx.fillStyle = 'rgba(15, 20, 28, 0.84)';
+        ctx.fillRect(bx, by, tw + padX * 2, boxH);
+        ctx.fillStyle = statusEl.style.color || '#7ee787';
+        ctx.fillText(st, bx + padX, by + Math.round(boxH / 2));
+      }
+
+      var fname = ('rf3d_' + LINK.name1 + '_to_' + LINK.name2).replace(/[^A-Za-z0-9_-]+/g, '_') + '.jpg';
+      out.toBlob(function (blob) {
+        if (!blob) {
+          showBootErr('JPEG export returned empty data.');
+          btn.innerHTML = oldHtml;
+          return;
+        }
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = url;
+        a.download = fname;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+        btn.innerHTML = oldHtml;
+      }, 'image/jpeg', 0.92);
+    } catch (e) {
+      showBootErr('Save JPEG failed (cross-origin restriction): ' + (e && e.message ? e.message : String(e)));
+      btn.innerHTML = oldHtml;
+    }
+  }
+
+  // 7. Live Parameter Editing (Freq, TX H, RX H)
+  function syncCgiUrl() {
+    if (!LINK.cgiUrl || window.location.protocol === 'file:' || !window.history || !window.history.replaceState) return;
+    var u = new URL(window.location.href);
+    u.searchParams.set('freq', LINK.freqGhz.toFixed(2));
+    u.searchParams.set('h1', LINK.h1.toFixed(1));
+    u.searchParams.set('h2', LINK.h2.toFixed(1));
+    window.history.replaceState(null, '', u.toString());
+  }
+
+  function applyLinkParameters(normalizeInputs) {
+    var fVal = parseFloat(inFreq.value);
+    var h1Val = parseFloat(inH1.value);
+    var h2Val = parseFloat(inH2.value);
+
+    if (!isNaN(fVal) && fVal >= 0.1 && fVal <= 100) LINK.freqGhz = fVal;
+    if (!isNaN(h1Val) && h1Val >= 0.5 && h1Val <= 600) LINK.h1 = h1Val;
+    if (!isNaN(h2Val) && h2Val >= 0.5 && h2Val <= 600) LINK.h2 = h2Val;
+
+    if (normalizeInputs) {
+      inFreq.value = LINK.freqGhz;
+      inH1.value   = LINK.h1;
+      inH2.value   = LINK.h2;
+    }
+
+    recomputeSamples();
+    updateMetaBanner();
+    rebuildFresnelPrimitives();
+    updateTowersAndBeamEntities();
+    recolorAllClutterAndUpdateStatus();
+    syncCgiUrl();
+  }
+
+  inFreq.addEventListener('input',  function () { applyLinkParameters(false); });
+  inH1.addEventListener('input',    function () { applyLinkParameters(false); });
+  inH2.addEventListener('input',    function () { applyLinkParameters(false); });
+  inFreq.addEventListener('change', function () { applyLinkParameters(true); });
+  inH1.addEventListener('change',   function () { applyLinkParameters(true); });
+  inH2.addEventListener('change',   function () { applyLinkParameters(true); });
+
+  // 8. Camera Controls
   function lookBetween(pFrom, pTo, elevOffset) {
     var camPos = Cesium.Cartesian3.fromDegrees(pFrom.lon, pFrom.lat, pFrom.alt + elevOffset);
     var tgtPos = Cesium.Cartesian3.fromDegrees(pTo.lon, pTo.lat, pTo.alt);
@@ -1083,9 +1497,16 @@ my $html = <<'END_HTML';
     setCameraAt(progress);
   };
 
-  document.getElementById('btnTx').onclick   = function () { progress = 0.0; slider.value = 0; pctLbl.textContent = '0.0%'; viewFromEndpoint(0.0, 0.25); };
-  document.getElementById('btnRx').onclick   = function () { progress = 1.0; slider.value = 1000; pctLbl.textContent = '100.0%'; viewFromEndpoint(1.0, 0.75); };
-  document.getElementById('btnOver').onclick = function () { stopFly(); viewOverview(); };
+  document.getElementById('btnTx').onclick    = function () { progress = 0.0; slider.value = 0; pctLbl.textContent = '0.0%'; viewFromEndpoint(0.0, 0.25); };
+  document.getElementById('btnRx').onclick    = function () { progress = 1.0; slider.value = 1000; pctLbl.textContent = '100.0%'; viewFromEndpoint(1.0, 0.75); };
+  document.getElementById('btnOver').onclick  = function () { stopFly(); viewOverview(); };
+  document.getElementById('btnReset').onclick = function () {
+    inFreq.value = INIT_PARAMS.freqGhz;
+    inH1.value   = INIT_PARAMS.h1;
+    inH2.value   = INIT_PARAMS.h2;
+    applyLinkParameters(true);
+  };
+  document.getElementById('btnSave').onclick  = saveScreenJpeg;
 
   document.getElementById('chk100').onchange   = function (e) { f100.prim.show = e.target.checked; };
   document.getElementById('chk60').onchange    = function (e) { f60.prim.show  = e.target.checked; };
@@ -1095,7 +1516,8 @@ my $html = <<'END_HTML';
     if (e.target.checked && !osmBuilt) { LINK.osmEnabled = true; runClutterPipeline(); }
   };
   document.getElementById('chkClutter').onchange = function (e) {
-    for (var i = 0; i < clutterPrimitives.length; i++) clutterPrimitives[i].show = e.target.checked;
+    if (treePrimitive)   treePrimitive.show   = e.target.checked;
+    if (fbBldgPrimitive) fbBldgPrimitive.show = e.target.checked;
     if (e.target.checked && !satClutterBuilt) { LINK.clutterAuto = true; runClutterPipeline(); }
   };
 
@@ -1111,8 +1533,9 @@ my $html = <<'END_HTML';
 END_HTML
 
 $html =~ s/__TITLE__/$title_str/g;
+$html =~ s/__BANNER_TITLE__/$h_banner/g;
+$html =~ s/__LOGO_HTML__/$logo_html/g;
 $html =~ s/__HUD_TITLE__/$hud_title/g;
-$html =~ s/__HUD_META__/$hud_meta/g;
 $html =~ s/__LINK_JSON__/$link_json/g;
 $html =~ s/__CLUTTER_CHK__/$clutter_chk/g;
 $html =~ s/__OSM_CHK__/$osm_chk/g;
@@ -1136,7 +1559,6 @@ sub fetch_osm_cached {
         }
     }
 
-    # 1) Try Geofabrik Postpass first (fast PostGIS spatial corridor query)
     my ($min_lat, $max_lat) = ($la1 < $la2) ? ($la1, $la2) : ($la2, $la1);
     my ($min_lon, $max_lon) = ($lo1 < $lo2) ? ($lo1, $lo2) : ($lo2, $lo1);
     my $pad = 0.0025;
@@ -1153,7 +1575,6 @@ sub fetch_osm_cached {
         return $pp->content;
     }
 
-    # 2) Fallback to VK Maps Overpass & overpass-api.de
     my $n_boxes = int($dist_m / 600) + 1;
     $n_boxes = 2 if $n_boxes < 2; $n_boxes = 16 if $n_boxes > 16;
     my $half_lat = ($dist_m > 15000) ? 0.0028 : 0.0020;
@@ -1208,10 +1629,19 @@ sub num_param {
 }
 
 sub clean_label {
-    my ($s) = @_;
+    my ($s, $max_len) = @_;
+    $max_len //= 48;
     $s =~ s/[\x00-\x1f\x7f]//g;
-    $s = substr($s, 0, 48);
+    $s = substr($s, 0, $max_len);
     return length($s) ? $s : 'Site';
+}
+
+sub clean_url {
+    my ($u) = @_;
+    $u =~ s/^\s+|\s+$//g;
+    $u =~ s/[\x00-\x1f\x7f"'<>]//g;
+    return '' unless $u =~ m{^(?:https?://|/[^/])}i;
+    return substr($u, 0, 300);
 }
 
 sub html_esc {
