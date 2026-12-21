@@ -8,28 +8,52 @@ use LWP::UserAgent;
 use GD;
 
 use constant PI             => 4 * atan2(1, 1);
-use constant EARTH_RADIUS_M => 6_371_000.0;
+use constant EARTH_RADIUS_M => 6_378_137.0;   # Earth radius in meters: 6_378_137.0 (WGS84) or 6_371_000.0 (mean)
 use constant C_GHZ_M        => 0.299792458;
 
+# ==================== PRODUCTION SECURITY CONFIG ====================
+my $DEFAULT_TITLE      = 'GBPPR Microwave RF Link 3D Viewer';
+my $DEFAULT_LOGO       = '';          # e.g. '/images/company_logo.png'
+my $ALLOW_URL_BRANDING = 0;           # Keep 0 for public internet (prevents ?title=/ ?logo= spoofing)
+my $MAX_QUERY_BYTES    = 2048;
+my $MAX_OSM_DIST_M     = 80_000;      # Skip server-side Overpass/Postpass if path > 80 km
+my $MAX_CACHE_FILES    = 4000;        # Prevents cache disk exhaustion
+my $CACHE_DIR          = '/var/cache/rf3d'; # Create & chown to web user (chmod 700); falls back to no-cache if absent
+# ====================================================================
+
 my $TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+my $NLCD_WMS_URL  = 'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms';
 
 my ($lat1, $lon1, $lat2, $lon2);
 my ($name1, $name2) = ('TX', 'RX');
-my ($h1, $h2)       = (25.0, 25.0);
+my ($h1, $h2)       = (25.0, 25.0);   # Always meters in CLI / query string
 my $freq_ghz        = 5.8;
 my $k_factor        = 4.0 / 3.0;
 my $clutter_mode    = 'auto';
 my $osm_enabled     = 1;
+my $nlcd_enabled    = 1;
+my $units           = 'ft';            # Display toggle default: m | ft
 my $tree_h          = 15.0;
 my $bldg_h          = 10.0;
-my $banner_title    = 'GBPPR Microwave RF Link 3D Viewer';
-my $logo_url        = '';
-my $cache_dir       = '/tmp/rf_tile_cache';
+my $banner_title    = $DEFAULT_TITLE;
+my $logo_url        = $DEFAULT_LOGO;
 
 my $is_cgi = defined $ENV{GATEWAY_INTERFACE};
-my %q      = $is_cgi ? parse_query_string($ENV{QUERY_STRING} // '') : ();
+my %q;
 
 if ($is_cgi) {
+    my $qs = $ENV{QUERY_STRING} // '';
+    if (length($qs) > $MAX_QUERY_BYTES) {
+        send_cgi_error(414, 'URI Too Long', 'Query string exceeds maximum allowed length.');
+    }
+    %q = parse_query_string($qs);
+
+    # Same-origin NLCD 2021 WMS tile proxy (avoids browser CORS & caches PNG tiles)
+    if ($q{fetch_nlcd}) {
+        handle_fetch_nlcd(\%q, $CACHE_DIR);
+        exit 0;
+    }
+
     $lat1         = num_param($q{lat1});
     $lon1         = num_param($q{lon1});
     $lat2         = num_param($q{lat2});
@@ -41,11 +65,16 @@ if ($is_cgi) {
     $tree_h       = num_param($q{tree_h}) // 15.0;
     $bldg_h       = num_param($q{bldg_h}) // 10.0;
     $clutter_mode = ($q{clutter} && $q{clutter} =~ /^none$/i) ? 'none' : 'auto';
-    $osm_enabled  = (defined $q{osm} && $q{osm} eq '0') ? 0 : 1;
+    $osm_enabled  = (defined $q{osm}  && $q{osm}  eq '0') ? 0 : 1;
+    $nlcd_enabled = (defined $q{nlcd} && $q{nlcd} eq '0') ? 0 : 1;
+    $units        = (defined $q{units} && $q{units} =~ /^ft$/i) ? 'ft' : 'm';
     $name1        = clean_label($q{name1} // 'TX', 48);
     $name2        = clean_label($q{name2} // 'RX', 48);
-    $banner_title = clean_label($q{title} // $banner_title, 96);
-    $logo_url     = clean_url($q{logo} // '');
+    if ($ALLOW_URL_BRANDING) {
+        $banner_title = clean_label($q{title} // $DEFAULT_TITLE, 96);
+        my $req_logo  = clean_same_origin_url($q{logo} // '');
+        $logo_url     = $req_logo if length $req_logo;
+    }
 } else {
     GetOptions(
         'lat1=f'    => \$lat1,
@@ -60,62 +89,79 @@ if ($is_cgi) {
         'k=f'       => \$k_factor,
         'clutter=s' => \$clutter_mode,
         'osm!'      => \$osm_enabled,
+        'nlcd!'     => \$nlcd_enabled,
+        'units=s'   => \$units,
         'tree-h=f'  => \$tree_h,
         'bldg-h=f'  => \$bldg_h,
         'title=s'   => \$banner_title,
         'logo=s'    => \$logo_url,
-        'cache=s'   => \$cache_dir,
-    ) or die "Usage: $0 --lat1 <lat> --lon1 <lon> --lat2 <lat> --lon2 <lon> [--h1 25 --h2 25 --freq 5.8 --title 'My Link' --logo /logo.png]\n";
+        'cache=s'   => \$CACHE_DIR,
+    ) or die "Usage: $0 --lat1 <lat> --lon1 <lon> --lat2 <lat> --lon2 <lon> [--h1 25 --h2 25 --freq 5.8 --units ft]\n";
+    $units        = ($units =~ /^ft$/i) ? 'ft' : 'm';
     $name1        = clean_label($name1, 48);
     $name2        = clean_label($name2, 48);
     $banner_title = clean_label($banner_title, 96);
-    $logo_url     = clean_url($logo_url);
+    $logo_url     = clean_same_origin_url($logo_url);
 }
 
+# Strict numeric range validation
 if (!defined $lat1 || !defined $lon1 || !defined $lat2 || !defined $lon2
     || $lat1 < -85 || $lat1 > 85 || $lat2 < -85 || $lat2 > 85
     || $lon1 < -180 || $lon1 > 180 || $lon2 < -180 || $lon2 > 180
-    || $freq_ghz <= 0 || $k_factor <= 0) {
+    || $h1 < 0.5 || $h1 > 1000 || $h2 < 0.5 || $h2 > 1000
+    || $freq_ghz < 0.1 || $freq_ghz > 300
+    || $k_factor < 0.2 || $k_factor > 20
+    || $tree_h < 1 || $tree_h > 200
+    || $bldg_h < 1 || $bldg_h > 200) {
     if ($is_cgi) {
-        print "Status: 400 Bad Request\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n";
-        print "Missing or invalid parameters. Required: lat1, lon1, lat2, lon2.\n";
-        exit 0;
+        send_cgi_error(400, 'Bad Request', 'Missing or out-of-range parameters.');
     }
-    die "Invalid or missing parameters.\n";
+    die "Invalid or out-of-range parameters.\n";
 }
 
-my $ua = LWP::UserAgent->new(timeout => 22, agent => 'RFLink3DViewer/1.8 (perl-cgi-rf-tool)');
+my ($dist_m, $az1, $az2) = link_metrics($lat1, $lon1, $lat2, $lon2);
+if ($dist_m < 10.0) {
+    if ($is_cgi) {
+        send_cgi_error(400, 'Bad Request', 'TX and RX locations must be at least 10 meters apart.');
+    }
+    die "TX and RX locations must be at least 10 meters apart.\n";
+}
+
+my $ua = LWP::UserAgent->new(
+    timeout  => 12,
+    max_size => 5_000_000,
+    agent    => 'RFLink3DViewer/1.11 (perl-cgi-rf-tool)',
+);
 
 # Same-origin CGI endpoint for OSM buildings
 if ($is_cgi && $q{fetch_osm}) {
-    my ($dist_m) = link_metrics($lat1, $lon1, $lat2, $lon2);
-    my $json = fetch_osm_cached($ua, $lat1, $lon1, $lat2, $lon2, $dist_m, $cache_dir);
+    if ($dist_m > $MAX_OSM_DIST_M) {
+        print_cgi_json_headers(400, 'Bad Request');
+        print '{"error":"Path exceeds 80 km OSM lookup limit"}';
+        exit 0;
+    }
+    my $json = fetch_osm_cached($ua, $lat1, $lon1, $lat2, $lon2, $dist_m, $CACHE_DIR);
     if (defined $json) {
-        print "Content-Type: application/json; charset=UTF-8\r\n\r\n";
+        print_cgi_json_headers(200, 'OK');
         print $json;
     } else {
-        print "Status: 502 Bad Gateway\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n";
+        print_cgi_json_headers(502, 'Bad Gateway');
         print '{"error":"OSM Postpass/Overpass servers unavailable"}';
     }
     exit 0;
 }
 
 my %mem;
-my $g1_m = sample_terrarium_m($ua, 14, $lat1, $lon1, $cache_dir, \%mem);
-my $g2_m = sample_terrarium_m($ua, 14, $lat2, $lon2, $cache_dir, \%mem);
+my $g1_m = sample_terrarium_m($ua, 14, $lat1, $lon1, $CACHE_DIR, \%mem);
+my $g2_m = sample_terrarium_m($ua, 14, $lat2, $lon2, $CACHE_DIR, \%mem);
 
-my ($dist_m, $az1, $az2) = link_metrics($lat1, $lon1, $lat2, $lon2);
-my $lambda_m = C_GHZ_M / $freq_ghz;
-my $max_r1   = 0.5 * sqrt($lambda_m * $dist_m);
-
-my $j_name1   = js_str($name1);
-my $j_name2   = js_str($name2);
-my $j_title   = js_str($banner_title);
-my $j_logo    = js_str($logo_url);
-my $h_name1   = html_esc($name1);
-my $h_name2   = html_esc($name2);
-my $h_banner  = html_esc($banner_title);
-my $cgi_self  = $is_cgi ? js_str($ENV{SCRIPT_NAME} // 'rf3d.cgi') : '';
+my $j_name1  = js_str($name1);
+my $j_name2  = js_str($name2);
+my $j_title  = js_str($banner_title);
+my $j_logo   = js_str($logo_url);
+my $h_name1  = html_esc($name1);
+my $h_name2  = html_esc($name2);
+my $h_banner = html_esc($banner_title);
 
 my $title_str = sprintf('%s - %s to %s (%.2f km)', $h_banner, $h_name1, $h_name2, $dist_m / 1000.0);
 my $hud_title = "$h_name1 &rarr; $h_name2";
@@ -141,14 +187,17 @@ my $link_json = sprintf(
     '{"lat1":%.7f,"lon1":%.7f,"g1":%.2f,"h1":%.2f,"name1":"%s",'
   . '"lat2":%.7f,"lon2":%.7f,"g2":%.2f,"h2":%.2f,"name2":"%s",'
   . '"freqGhz":%.4f,"kFactor":%.5f,"distM":%.2f,"az1":%.2f,"az2":%.2f,'
-  . '"clutterAuto":%s,"osmEnabled":%s,"treeH":%.1f,"bldgH":%.1f,'
-  . '"cgiUrl":"%s","bannerTitle":"%s","logoUrl":"%s"}',
+  . '"clutterAuto":%s,"osmEnabled":%s,"nlcdEnabled":%s,"units":"%s","treeH":%.1f,"bldgH":%.1f,'
+  . '"isCgi":%s,"bannerTitle":"%s","logoUrl":"%s"}',
     $lat1, $lon1, $g1_m, $h1, $j_name1,
     $lat2, $lon2, $g2_m, $h2, $j_name2,
     $freq_ghz, $k_factor, $dist_m, $az1, $az2,
     ($clutter_mode eq 'auto' ? 'true' : 'false'),
-    ($osm_enabled ? 'true' : 'false'),
-    $tree_h, $bldg_h, $cgi_self, $j_title, $j_logo
+    ($osm_enabled  ? 'true' : 'false'),
+    ($nlcd_enabled ? 'true' : 'false'),
+    $units, $tree_h, $bldg_h,
+    ($is_cgi ? 'true' : 'false'),
+    $j_title, $j_logo
 );
 
 my $clutter_chk = ($clutter_mode eq 'auto') ? 'checked' : '';
@@ -199,18 +248,32 @@ my $html = <<'END_HTML';
       position: absolute; top: 60px; left: 12px; z-index: 20;
       background: rgba(15, 20, 28, 0.88); color: #eef2f6;
       border: 1px solid rgba(255,255,255,0.16); border-radius: 10px;
-      padding: 12px 14px; max-width: 440px; backdrop-filter: blur(6px);
+      padding: 12px 14px; max-width: 455px; backdrop-filter: blur(6px);
       box-shadow: 0 6px 24px rgba(0,0,0,0.45); font-size: 13px;
     }
     #hud h1 { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: #fff; }
     #hudMeta { color: #b8c4d0; line-height: 1.45; margin-bottom: 8px; }
     #clutterStatus { font-size: 12px; color: #7ee787; margin-bottom: 8px; line-height: 1.35; }
     #errBox { display: none; font-size: 12px; color: #ffdcd7; background: rgba(180,30,30,0.55); border: 1px solid #f85149; border-radius: 6px; padding: 6px 8px; margin-bottom: 8px; word-break: break-word; }
-    .param-grid {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+    .param-box {
       margin-bottom: 10px; padding: 8px; border-radius: 8px;
       background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.10);
     }
+    .unit-row {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 8px; font-size: 11px; color: #b8c4d0; font-weight: 600;
+    }
+    .seg-toggle {
+      display: inline-flex; border-radius: 6px; overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.20); background: #0f1620;
+    }
+    .seg-btn {
+      background: transparent; color: #9fb0c2; border: none; border-radius: 0;
+      padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .seg-btn:hover { background: rgba(255,255,255,0.08); color: #fff; }
+    .seg-btn.active { background: #1f6feb; color: #fff; }
+    .param-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
     .param-grid label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: #9fb0c2; font-weight: 600; }
     .param-grid input {
       width: 100%; box-sizing: border-box; padding: 4px 6px; border-radius: 5px;
@@ -251,16 +314,25 @@ my $html = <<'END_HTML';
     <div id="errBox"></div>
     <div id="hudMeta"></div>
     <div id="clutterStatus">Step 1/4: Checking CesiumJS...</div>
-    <div class="param-grid">
-      <label>Freq (GHz)
-        <input id="inFreq" type="number" step="0.1" min="0.1" max="100" />
-      </label>
-      <label>TX H (m)
-        <input id="inH1" type="number" step="1" min="1" max="600" />
-      </label>
-      <label>RX H (m)
-        <input id="inH2" type="number" step="1" min="1" max="600" />
-      </label>
+    <div class="param-box">
+      <div class="unit-row">
+        <span>Height Units:</span>
+        <div class="seg-toggle" role="group" aria-label="Height Units">
+          <button type="button" id="btnUnitM"  class="seg-btn">Meters (m)</button>
+          <button type="button" id="btnUnitFt" class="seg-btn">Feet (ft)</button>
+        </div>
+      </div>
+      <div class="param-grid">
+        <label>Freq (GHz)
+          <input id="inFreq" type="number" step="0.1" min="0.1" max="300" />
+        </label>
+        <label><span id="lblH1">TX H (m)</span>
+          <input id="inH1" type="number" step="1" min="0.5" max="1000" />
+        </label>
+        <label><span id="lblH2">RX H (m)</span>
+          <input id="inH2" type="number" step="1" min="0.5" max="1000" />
+        </label>
+      </div>
     </div>
     <div class="btns">
       <button id="btnFly">&#9654; Fly Along Path</button>
@@ -280,7 +352,8 @@ my $html = <<'END_HTML';
       <label><input id="chk60"      type="checkbox" checked /> 60% F1</label>
       <label><input id="chkRings"   type="checkbox" checked /> Rings</label>
       <label><input id="chkOsm"     type="checkbox" __OSM_CHK__ /> OSM Bldgs</label>
-      <label><input id="chkClutter" type="checkbox" __CLUTTER_CHK__ /> Trees/Fallback</label>
+      <label><input id="chkClutter" type="checkbox" __CLUTTER_CHK__ /> Clutter (NLCD/Sat)</label>
+      <label><input id="chkNlcdMap" type="checkbox" /> NLCD Map</label>
     </div>
   </div>
 
@@ -299,10 +372,10 @@ my $html = <<'END_HTML';
     return;
   }
 
+  var FT_PER_M = 3.280839895;
   var LINK = __LINK_JSON__;
   var INIT_PARAMS = { freqGhz: LINK.freqGhz, h1: LINK.h1, h2: LINK.h2 };
 
-  // Preload CORS-safe copy of external logo (if any) so JPEG export stays untainted
   var corsLogoImg = null;
   if (LINK.logoUrl) {
     var li = new Image();
@@ -312,15 +385,45 @@ my $html = <<'END_HTML';
     li.src = LINK.logoUrl;
   }
 
-  var inFreq = document.getElementById('inFreq');
-  var inH1   = document.getElementById('inH1');
-  var inH2   = document.getElementById('inH2');
-  inFreq.value = LINK.freqGhz;
-  inH1.value   = LINK.h1;
-  inH2.value   = LINK.h2;
+  var inFreq    = document.getElementById('inFreq');
+  var inH1      = document.getElementById('inH1');
+  var inH2      = document.getElementById('inH2');
+  var lblH1     = document.getElementById('lblH1');
+  var lblH2     = document.getElementById('lblH2');
+  var btnUnitM  = document.getElementById('btnUnitM');
+  var btnUnitFt = document.getElementById('btnUnitFt');
+
+  function toDisplayH(meters) { return (LINK.units === 'ft') ? (meters * FT_PER_M) : meters; }
+  function fromDisplayH(val)  { return (LINK.units === 'ft') ? (val / FT_PER_M) : val; }
+  function fmtH(meters, decimals) {
+    var d = (decimals === undefined) ? 0 : decimals;
+    var u = (LINK.units === 'ft') ? 'ft' : 'm';
+    return toDisplayH(meters).toFixed(d) + u;
+  }
+
+  function syncUnitUi(updateInputs) {
+    var isFt = (LINK.units === 'ft');
+    btnUnitM.classList.toggle('active', !isFt);
+    btnUnitFt.classList.toggle('active', isFt);
+    lblH1.textContent = isFt ? 'TX H (ft)' : 'TX H (m)';
+    lblH2.textContent = isFt ? 'RX H (ft)' : 'RX H (m)';
+    inH1.min = inH2.min = isFt ? '1.6'  : '0.5';
+    inH1.max = inH2.max = isFt ? '3280' : '1000';
+    if (updateInputs) {
+      inFreq.value = LINK.freqGhz;
+      inH1.value   = toDisplayH(LINK.h1).toFixed(1);
+      inH2.value   = toDisplayH(LINK.h2).toFixed(1);
+    }
+  }
+  syncUnitUi(true);
 
   function escHtml(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function updateMetaBanner() {
@@ -328,19 +431,20 @@ my $html = <<'END_HTML';
     var maxR1 = 0.5 * Math.sqrt(lam * LINK.distM);
     metaEl.innerHTML =
       'Distance: <b>' + (LINK.distM / 1000).toFixed(2) + ' km (' + (LINK.distM * 0.000621371).toFixed(2) + ' mi)</b><br/>'
-      + 'Freq: <b>' + LINK.freqGhz.toFixed(2) + ' GHz</b> | Max F1 Radius: <b>' + maxR1.toFixed(1) + ' m</b> | K=' + LINK.kFactor.toFixed(2) + '<br/>'
-      + escHtml(LINK.name1) + ': ' + LINK.g1.toFixed(0) + 'm+' + LINK.h1.toFixed(0) + 'm | '
-      + escHtml(LINK.name2) + ': ' + LINK.g2.toFixed(0) + 'm+' + LINK.h2.toFixed(0) + 'm | '
+      + 'Freq: <b>' + LINK.freqGhz.toFixed(2) + ' GHz</b> | Max F1 Radius: <b>' + fmtH(maxR1, 1) + '</b> | K=' + LINK.kFactor.toFixed(2) + '<br/>'
+      + escHtml(LINK.name1) + ': ' + fmtH(LINK.g1, 0) + '+' + fmtH(LINK.h1, 0) + ' | '
+      + escHtml(LINK.name2) + ': ' + fmtH(LINK.g2, 0) + '+' + fmtH(LINK.h2, 0) + ' | '
       + 'Az: ' + LINK.az1.toFixed(1) + '&deg; / ' + LINK.az2.toFixed(1) + '&deg;';
     topRightEl.textContent =
       LINK.name1 + ' -> ' + LINK.name2 + ' | ' + (LINK.distM / 1000).toFixed(2) + ' km | '
-      + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + maxR1.toFixed(1) + 'm';
+      + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + fmtH(maxR1, 1);
   }
   updateMetaBanner();
 
-  // 1. Tile Loaders (AWS Terrarium DEM + Esri Satellite RGB)
-  var demCache = new Map();
-  var satCache = new Map();
+  // 1. Tile Loaders (Terrarium DEM, Esri Satellite, NLCD 2021 WMS)
+  var demCache  = new Map();
+  var satCache  = new Map();
+  var nlcdCache = new Map();
 
   function loadTileRGBA(url, cacheMap, key) {
     if (cacheMap.has(key)) return cacheMap.get(key);
@@ -375,6 +479,31 @@ my $html = <<'END_HTML';
       'https://services.arcgisonline.com/arcgis/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x,
       satCache, z + '/' + x + '/' + y
     );
+  }
+
+  function tileTo3857Bbox(z, tx, ty) {
+    var origin = 20037508.342789244;
+    var n      = Math.pow(2, z);
+    var tileM  = (2.0 * origin) / n;
+    var minx   = -origin + tx * tileM;
+    var maxx   = -origin + (tx + 1) * tileM;
+    var maxy   =  origin - ty * tileM;
+    var miny   =  origin - (ty + 1) * tileM;
+    return minx.toFixed(2) + ',' + miny.toFixed(2) + ',' + maxx.toFixed(2) + ',' + maxy.toFixed(2);
+  }
+
+  function nlcdTileUrl(z, tx, ty) {
+    if (LINK.isCgi && window.location.protocol !== 'file:') {
+      return window.location.pathname + '?fetch_nlcd=1&z=' + z + '&x=' + tx + '&y=' + ty;
+    }
+    return 'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms'
+         + '?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=NLCD_2021_Land_Cover_L48'
+         + '&STYLES=&SRS=EPSG:3857&BBOX=' + tileTo3857Bbox(z, tx, ty)
+         + '&WIDTH=256&HEIGHT=256&FORMAT=image/png&TRANSPARENT=TRUE';
+  }
+
+  function getNlcdPixels(z, tx, ty) {
+    return loadTileRGBA(nlcdTileUrl(z, tx, ty), nlcdCache, z + '/' + tx + '/' + ty);
   }
 
   statusEl.textContent = 'Step 2/4: Creating 3D globe...';
@@ -440,6 +569,30 @@ my $html = <<'END_HTML';
   viewer.scene.renderError.addEventListener(function (scene, err) {
     showBootErr('Cesium Render Error: ' + (err && err.message ? err.message : String(err)));
   });
+
+  // Optional 3D NLCD 2021 Land Cover Overlay Layer (toggled via checkbox)
+  var nlcdOverlayLayer = null;
+  if (LINK.isCgi && window.location.protocol !== 'file:') {
+    nlcdOverlayLayer = viewer.imageryLayers.addImageryProvider(
+      new Cesium.UrlTemplateImageryProvider({
+        url: window.location.pathname + '?fetch_nlcd=1&z={z}&x={x}&y={y}',
+        minimumLevel: 8,
+        maximumLevel: 14,
+        credit: 'NLCD 2021: USGS / MRLC'
+      })
+    );
+  } else {
+    nlcdOverlayLayer = viewer.imageryLayers.addImageryProvider(
+      new Cesium.WebMapServiceImageryProvider({
+        url: 'https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms',
+        layers: 'NLCD_2021_Land_Cover_L48',
+        parameters: { transparent: true, format: 'image/png' },
+        credit: 'NLCD 2021: USGS / MRLC'
+      })
+    );
+  }
+  nlcdOverlayLayer.alpha = 0.50;
+  nlcdOverlayLayer.show  = false;
 
   statusEl.textContent = 'Step 3/4: Building RF beam & Fresnel tubes...';
 
@@ -594,7 +747,7 @@ my $html = <<'END_HTML';
 
   function createTower(lat, lon, g, h, name, col) {
     var lineEnt = viewer.entities.add({
-      name: name + ' (' + h + 'm AGL)',
+      name: name + ' (' + fmtH(h, 0) + ' AGL)',
       polyline: {
         positions: [ Cesium.Cartesian3.fromDegrees(lon, lat, g - 5), Cesium.Cartesian3.fromDegrees(lon, lat, g + h) ],
         width: 5,
@@ -606,7 +759,7 @@ my $html = <<'END_HTML';
       position: Cesium.Cartesian3.fromDegrees(lon, lat, g + h),
       point: { pixelSize: 10, color: col, outlineColor: Cesium.Color.WHITE, outlineWidth: 2 },
       label: {
-        text: name + ' (' + h.toFixed(0) + 'm)',
+        text: name + ' (' + fmtH(h, 0) + ')',
         font: '13px sans-serif',
         pixelOffset: new Cesium.Cartesian2(0, -18),
         fillColor: Cesium.Color.WHITE,
@@ -623,21 +776,21 @@ my $html = <<'END_HTML';
   function updateTowersAndBeamEntities() {
     losEntity.polyline.positions = samples.map(function (s) { return Cesium.Cartesian3.fromDegrees(s.lon, s.lat, s.alt); });
 
-    txTower.lineEnt.name = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm AGL)';
+    txTower.lineEnt.name = LINK.name1 + ' (' + fmtH(LINK.h1, 0) + ' AGL)';
     txTower.lineEnt.polyline.positions = [
       Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 - 5),
       Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 + LINK.h1)
     ];
     txTower.topEnt.position   = Cesium.Cartesian3.fromDegrees(LINK.lon1, LINK.lat1, LINK.g1 + LINK.h1);
-    txTower.topEnt.label.text = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm)';
+    txTower.topEnt.label.text = LINK.name1 + ' (' + fmtH(LINK.h1, 0) + ')';
 
-    rxTower.lineEnt.name = LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm AGL)';
+    rxTower.lineEnt.name = LINK.name2 + ' (' + fmtH(LINK.h2, 0) + ' AGL)';
     rxTower.lineEnt.polyline.positions = [
       Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 - 5),
       Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 + LINK.h2)
     ];
     rxTower.topEnt.position   = Cesium.Cartesian3.fromDegrees(LINK.lon2, LINK.lat2, LINK.g2 + LINK.h2);
-    rxTower.topEnt.label.text = LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm)';
+    rxTower.topEnt.label.text = LINK.name2 + ' (' + fmtH(LINK.h2, 0) + ')';
   }
 
   // 3. Shared Geometry & Clutter Helpers
@@ -686,7 +839,7 @@ my $html = <<'END_HTML';
     return { severity: severity, perpDist: perpDist, clearanceM: vertMargin };
   }
 
-  // 4. OpenStreetMap 3D Buildings (Geofabrik Postpass GeoJSON + Overpass Fallback)
+  // 4. OpenStreetMap 3D Buildings
   var osmPrimitive = null;
   var osmBuilt = false;
   var osmSrcName = 'OSM';
@@ -713,7 +866,7 @@ my $html = <<'END_HTML';
     if (/^(industrial|warehouse|retail|school|church|supermarket)$/.test(b)) return { h: 9.0, src: 'type: ' + b };
     if (/^(house|detached|residential|semidetached_house|terrace|bungalow)$/.test(b)) return { h: 7.0, src: 'type: ' + b };
     if (/^(garage|shed|hut|carport|roof)$/.test(b)) return { h: 3.5, src: 'type: ' + b };
-    return { h: LINK.bldgH, src: 'default ' + LINK.bldgH + 'm' };
+    return { h: LINK.bldgH, src: 'default' };
   }
 
   function hasOsmBuildingNear(lat, lon, degTol) {
@@ -812,10 +965,12 @@ my $html = <<'END_HTML';
   }
 
   async function fetchOsmData() {
-    if (LINK.cgiUrl) {
-      var u = LINK.cgiUrl + '?fetch_osm=1&lat1=' + LINK.lat1 + '&lon1=' + LINK.lon1 + '&lat2=' + LINK.lat2 + '&lon2=' + LINK.lon2;
+    if (LINK.distM > 80000) return { json: null, src: null, err: 'skipped (>80 km)' };
+    if (LINK.isCgi && window.location.protocol !== 'file:') {
+      var u = window.location.pathname + '?fetch_osm=1&lat1=' + LINK.lat1 + '&lon1=' + LINK.lon1
+            + '&lat2=' + LINK.lat2 + '&lon2=' + LINK.lon2;
       var cr = await fetchJsonSafely(u, 23000);
-      if (cr.json) return { json: cr.json, src: 'CGI', err: null };
+      if (cr.json && !cr.json.error) return { json: cr.json, src: 'CGI', err: null };
     }
 
     var candidates = [
@@ -837,9 +992,9 @@ my $html = <<'END_HTML';
   }
 
   function formatOsmDesc(rec, severity) {
-    return 'Height: <b>' + rec.h.toFixed(1) + ' m</b> (' + rec.hSrc + ')<br/>'
-         + 'Roof AMSL: <b>' + rec.topElev.toFixed(1) + ' m</b><br/>'
-         + 'Building tag: ' + rec.bType + '<br/>'
+    return 'Height: <b>' + fmtH(rec.h, 1) + '</b> (' + escHtml(rec.hSrc) + ')<br/>'
+         + 'Roof AMSL: <b>' + fmtH(rec.topElev, 1) + '</b><br/>'
+         + 'Building tag: ' + escHtml(rec.bType) + '<br/>'
          + 'Fresnel status: <b>' + (severity === 2 ? 'INTRUDES 60% F1' : severity === 1 ? 'INTRUDES 100% F1' : 'Clear') + '</b>';
   }
 
@@ -930,10 +1085,11 @@ my $html = <<'END_HTML';
 
       osmBldgBoxes.push([minLat, maxLat, minLon, maxLon]);
 
-      var bTitle = (b.tags && b.tags.name) ? b.tags.name : ('OSM Building #' + b.id);
-      var bType  = (b.tags && b.tags.building) ? b.tags.building : 'yes';
-      var idObj  = { isOsmBldg: true, name: bTitle, desc: '' };
-      var rec    = {
+      var rawTitle = (b.tags && b.tags.name) ? String(b.tags.name) : ('OSM Building #' + b.id);
+      var bTitle   = escHtml(rawTitle.slice(0, 80));
+      var bType    = (b.tags && b.tags.building) ? String(b.tags.building).slice(0, 40) : 'yes';
+      var idObj    = { isOsmBldg: true, name: bTitle, desc: '' };
+      var rec      = {
         idObj: idObj, testPts: testPts, topElev: topElev,
         h: hInfo.h, hSrc: hInfo.src, bType: bType
       };
@@ -972,11 +1128,70 @@ my $html = <<'END_HTML';
     }
   }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
-  // 5. Satellite Trees + Unmapped Urban Fallback
+  // 5. NLCD 2021 Land Cover (US CONUS) + Satellite RGB Fallback
   var treePrimitive = null, fbBldgPrimitive = null;
   var treeRecords   = [],   fbBldgRecords   = [];
-  var satClutterBuilt = false;
-  var osmLastErr = '';
+  var clutterBuilt  = false;
+  var nlcdUsedCount = 0, satFallbackCount = 0;
+  var osmLastErr    = '';
+
+  // Official USGS/MRLC NLCD RGB palette -> RF clutter height mapping
+  var NLCD_PALETTE = [
+    { code: 11, rgb: [ 70, 107, 159], cls: 'open',   scale: 0.00, name: 'Open Water' },
+    { code: 12, rgb: [209, 222, 248], cls: 'open',   scale: 0.00, name: 'Snow/Ice' },
+    { code: 21, rgb: [222, 197, 197], cls: 'scrub',  scale: 0.15, name: 'Developed Open' },
+    { code: 22, rgb: [217, 146, 130], cls: 'urban',  scale: 0.80, name: 'Developed Low' },
+    { code: 23, rgb: [235,   0,   0], cls: 'urban',  scale: 1.20, name: 'Developed Med' },
+    { code: 24, rgb: [171,   0,   0], cls: 'urban',  scale: 2.00, name: 'Developed High' },
+    { code: 31, rgb: [179, 172, 159], cls: 'open',   scale: 0.00, name: 'Barren' },
+    { code: 41, rgb: [104, 171,  95], cls: 'forest', scale: 1.15, name: 'Deciduous Forest' },
+    { code: 42, rgb: [ 28,  95,  44], cls: 'forest', scale: 1.30, name: 'Evergreen Forest' },
+    { code: 43, rgb: [181, 197, 143], cls: 'forest', scale: 1.10, name: 'Mixed Forest' },
+    { code: 52, rgb: [204, 184, 121], cls: 'scrub',  scale: 0.25, name: 'Shrub/Scrub' },
+    { code: 71, rgb: [223, 223, 194], cls: 'open',   scale: 0.00, name: 'Grassland' },
+    { code: 81, rgb: [220, 217,  57], cls: 'open',   scale: 0.00, name: 'Pasture/Hay' },
+    { code: 82, rgb: [171, 108,  40], cls: 'open',   scale: 0.00, name: 'Crops' },
+    { code: 90, rgb: [184, 217, 235], cls: 'forest', scale: 0.80, name: 'Woody Wetlands' },
+    { code: 95, rgb: [108, 159, 184], cls: 'open',   scale: 0.00, name: 'Herb. Wetlands' }
+  ];
+
+  function inConus(lat, lon) {
+    return (lat >= 24.0 && lat <= 50.0 && lon >= -126.0 && lon <= -66.0);
+  }
+
+  function matchNlcdClass(r, g, b, a) {
+    if (a < 128) return null;
+    var best = null, bestD2 = 1600;
+    for (var i = 0; i < NLCD_PALETTE.length; i++) {
+      var p = NLCD_PALETTE[i];
+      var dr = r - p.rgb[0], dg = g - p.rgb[1], db = b - p.rgb[2];
+      var d2 = dr * dr + dg * dg + db * db;
+      if (d2 < bestD2) { bestD2 = d2; best = p; }
+    }
+    return best;
+  }
+
+  async function classifyNlcdPatchJS(z, lat, lon) {
+    if (!LINK.nlcdEnabled || !inConus(lat, lon)) return { ok: false, det: null };
+    var gp = latLonToGlobalPx(lat, lon, z);
+    var n  = Math.pow(2, z);
+    var cy = Math.max(0, Math.min(n * 256 - 1, Math.floor(gp[1])));
+    var tx = ((Math.floor(gp[0] / 256) % n) + n) % n;
+    var ty = Math.floor(cy / 256);
+    var px = Math.floor(gp[0]) - Math.floor(gp[0] / 256) * 256;
+    var py = cy - ty * 256;
+
+    var rgba = await getNlcdPixels(z, tx, ty);
+    if (!rgba) return { ok: false, det: null };
+
+    var idx = (py * 256 + px) * 4;
+    var hit = matchNlcdClass(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
+    if (!hit) return { ok: false, det: null };
+    if (hit.cls === 'open' || hit.scale <= 0) return { ok: true, det: null };
+
+    var h = (hit.cls === 'urban') ? (LINK.bldgH * hit.scale) : (LINK.treeH * hit.scale);
+    return { ok: true, det: { cls: hit.cls, h: h, nlcdCode: hit.code, nlcdName: hit.name } };
+  }
 
   async function classifySatPatchJS(z, lat, lon, slope) {
     var gp = latLonToGlobalPx(lat, lon, z);
@@ -1095,8 +1310,9 @@ my $html = <<'END_HTML';
       parts.push(osmOk ? (osmSrcName + ': ' + osmRecords.length + ' bldgs') : ('OSM unavailable (' + (osmLastErr || 'fallback') + ')'));
     }
     if (LINK.clutterAuto) {
-      var s = 'Sat: ' + treeRecords.length + ' trees';
-      if (fbBldgRecords.length > 0) s += ', ' + fbBldgRecords.length + ' est. bldgs';
+      var srcLbl = (nlcdUsedCount >= satFallbackCount && nlcdUsedCount > 0) ? 'NLCD21' : 'Sat';
+      var s = srcLbl + ': ' + treeRecords.length + ' trees';
+      if (fbBldgRecords.length > 0) s += ', ' + fbBldgRecords.length + ' dev/est bldgs';
       parts.push(s);
     }
     if (hit60 > 0) {
@@ -1114,8 +1330,9 @@ my $html = <<'END_HTML';
 
   async function runClutterPipeline() {
     var distKm = LINK.distM / 1000.0;
-    var demZ = (distKm > 60) ? 12 : (distKm > 25) ? 13 : 14;
-    var satZ = (distKm > 80) ? 14 : 15;
+    var demZ   = (distKm > 60) ? 12 : (distKm > 25) ? 13 : 14;
+    var satZ   = (distKm > 80) ? 14 : 15;
+    var nlcdZ  = 13; // ~19 m/px matches 30m NLCD cleanly
     var nAlong = Math.min(180, Math.max(60, Math.round(LINK.distM / 60)));
 
     statusEl.textContent = 'Step 4/4: Loading DEM terrain tiles...';
@@ -1133,9 +1350,23 @@ my $html = <<'END_HTML';
       if (!osmRes.ok) osmLastErr = osmRes.err || 'fallback';
     }
 
-    if (LINK.clutterAuto && !satClutterBuilt) {
-      satClutterBuilt = true;
-      statusEl.textContent = 'Scanning satellite vegetation along corridor...';
+    if (LINK.clutterAuto && !clutterBuilt) {
+      clutterBuilt = true;
+      var useNlcd = LINK.nlcdEnabled && inConus(LINK.lat1, LINK.lon1) && inConus(LINK.lat2, LINK.lon2);
+
+      if (useNlcd) {
+        statusEl.textContent = 'Loading NLCD 2021 clutter tiles...';
+        var nlcdPre = [];
+        for (var ni = 0; ni <= nAlong; ni += 2) {
+          var pn = pathSample(ni / nAlong);
+          var np = latLonToGlobalPx(pn.lat, pn.lon, nlcdZ);
+          var nn = Math.pow(2, nlcdZ);
+          nlcdPre.push(getNlcdPixels(nlcdZ, ((Math.floor(np[0] / 256) % nn) + nn) % nn, Math.floor(np[1] / 256)));
+        }
+        await Promise.all(nlcdPre);
+      }
+
+      statusEl.textContent = 'Building 3D clutter corridor...';
       var satPre = [];
       for (var si2 = 0; si2 <= nAlong; si2 += 2) {
         var ps = pathSample(si2 / nAlong);
@@ -1172,7 +1403,20 @@ my $html = <<'END_HTML';
           var clat = pc.lat + (offsetM * nPerp) / 111320.0;
           var clon = pc.lon + (offsetM * ePerp) / (111320.0 * cosLat);
 
-          var det = await classifySatPatchJS(satZ, clat, clon, slope);
+          var det = null;
+          if (useNlcd) {
+            var nRes = await classifyNlcdPatchJS(nlcdZ, clat, clon);
+            if (nRes.ok) {
+              nlcdUsedCount++;
+              det = nRes.det;
+            } else {
+              satFallbackCount++;
+              det = await classifySatPatchJS(satZ, clat, clon, slope);
+            }
+          } else {
+            satFallbackCount++;
+            det = await classifySatPatchJS(satZ, clat, clon, slope);
+          }
           if (!det) continue;
 
           if (hasOsmBuildingNear(clat, clon, 0.00018)) continue;
@@ -1205,10 +1449,10 @@ my $html = <<'END_HTML';
             }));
           } else {
             var rad = (det.cls === 'forest' ? 7.5 : 5.0) + rnd * 4.5;
-            var hVar = det.h * (0.85 + rnd * 0.3);
+            var hVar = det.h * (0.88 + rnd * 0.24);
             var baseCol = (det.cls === 'forest')
-              ? Cesium.Color.fromBytes(34 + Math.floor(rnd * 20), 108 + Math.floor(rnd * 30), 46, 255)
-              : Cesium.Color.fromBytes(95, 138 + Math.floor(rnd * 20), 62, 255);
+              ? Cesium.Color.fromBytes(30 + Math.floor(rnd * 20), 104 + Math.floor(rnd * 30), 44, 255)
+              : Cesium.Color.fromBytes(112, 145 + Math.floor(rnd * 20), 68, 255);
             var tcol = (prox.severity === 2) ? Cesium.Color.RED
                      : (prox.severity === 1) ? Cesium.Color.ORANGE
                      : baseCol;
@@ -1263,7 +1507,6 @@ my $html = <<'END_HTML';
     ctx.fill();
     ctx.stroke();
 
-    // Tower triangle + antenna + waves
     ctx.fillStyle = '#58a6ff';
     ctx.beginPath();
     ctx.moveTo(x + size * 0.50, y + size * 0.84);
@@ -1308,7 +1551,6 @@ my $html = <<'END_HTML';
       out.height = h + barH;
       var ctx = out.getContext('2d');
 
-      // Top header bar
       var grad = ctx.createLinearGradient(0, 0, w, 0);
       grad.addColorStop(0, '#0f1622');
       grad.addColorStop(1, '#162133');
@@ -1317,10 +1559,8 @@ my $html = <<'END_HTML';
       ctx.fillStyle = '#2f81f7';
       ctx.fillRect(0, barH - Math.max(2, Math.round(2 * dpr)), w, Math.max(2, Math.round(2 * dpr)));
 
-      // Draw current 3D scene
       ctx.drawImage(glCanvas, 0, barH);
 
-      // Logo + Title on left of header
       var curX = Math.round(14 * dpr);
       var iconH = Math.round(30 * dpr);
       var iconY = Math.round((barH - iconH) / 2);
@@ -1338,18 +1578,16 @@ my $html = <<'END_HTML';
       ctx.textBaseline = 'middle';
       ctx.fillText(LINK.bannerTitle, curX, Math.round(barH / 2));
 
-      // Link summary on right of header
       var lam = 0.299792458 / LINK.freqGhz;
       var maxR1 = 0.5 * Math.sqrt(lam * LINK.distM);
-      var summary = LINK.name1 + ' (' + LINK.h1.toFixed(0) + 'm) -> ' + LINK.name2 + ' (' + LINK.h2.toFixed(0) + 'm) | '
-                  + (LINK.distM / 1000).toFixed(2) + ' km | ' + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + maxR1.toFixed(1) + 'm';
+      var summary = LINK.name1 + ' (' + fmtH(LINK.h1, 0) + ') -> ' + LINK.name2 + ' (' + fmtH(LINK.h2, 0) + ') | '
+                  + (LINK.distM / 1000).toFixed(2) + ' km | ' + LINK.freqGhz.toFixed(2) + ' GHz | F1=' + fmtH(maxR1, 1);
       ctx.fillStyle = '#b8c4d0';
       ctx.font = Math.round(12 * dpr) + 'px system-ui, sans-serif';
       ctx.textAlign = 'right';
       ctx.fillText(summary, w - Math.round(14 * dpr), Math.round(barH / 2));
       ctx.textAlign = 'left';
 
-      // Status badge in bottom-left of exported JPEG
       var st = statusEl.textContent || '';
       if (st) {
         ctx.font = 'bold ' + Math.round(12 * dpr) + 'px system-ui, sans-serif';
@@ -1387,30 +1625,33 @@ my $html = <<'END_HTML';
     }
   }
 
-  // 7. Live Parameter Editing (Freq, TX H, RX H)
+  // 7. Live Parameter Editing & Unit Switching
   function syncCgiUrl() {
-    if (!LINK.cgiUrl || window.location.protocol === 'file:' || !window.history || !window.history.replaceState) return;
+    if (!LINK.isCgi || window.location.protocol === 'file:' || !window.history || !window.history.replaceState) return;
     var u = new URL(window.location.href);
     u.searchParams.set('freq', LINK.freqGhz.toFixed(2));
     u.searchParams.set('h1', LINK.h1.toFixed(1));
     u.searchParams.set('h2', LINK.h2.toFixed(1));
+    u.searchParams.set('units', LINK.units);
     window.history.replaceState(null, '', u.toString());
   }
 
   function applyLinkParameters(normalizeInputs) {
-    var fVal = parseFloat(inFreq.value);
-    var h1Val = parseFloat(inH1.value);
-    var h2Val = parseFloat(inH2.value);
+    var fVal  = parseFloat(inFreq.value);
+    var h1Raw = parseFloat(inH1.value);
+    var h2Raw = parseFloat(inH2.value);
 
-    if (!isNaN(fVal) && fVal >= 0.1 && fVal <= 100) LINK.freqGhz = fVal;
-    if (!isNaN(h1Val) && h1Val >= 0.5 && h1Val <= 600) LINK.h1 = h1Val;
-    if (!isNaN(h2Val) && h2Val >= 0.5 && h2Val <= 600) LINK.h2 = h2Val;
-
-    if (normalizeInputs) {
-      inFreq.value = LINK.freqGhz;
-      inH1.value   = LINK.h1;
-      inH2.value   = LINK.h2;
+    if (!isNaN(fVal) && fVal >= 0.1 && fVal <= 300) LINK.freqGhz = fVal;
+    if (!isNaN(h1Raw)) {
+      var h1M = fromDisplayH(h1Raw);
+      if (h1M >= 0.5 && h1M <= 1000) LINK.h1 = h1M;
     }
+    if (!isNaN(h2Raw)) {
+      var h2M = fromDisplayH(h2Raw);
+      if (h2M >= 0.5 && h2M <= 1000) LINK.h2 = h2M;
+    }
+
+    if (normalizeInputs) syncUnitUi(true);
 
     recomputeSamples();
     updateMetaBanner();
@@ -1419,6 +1660,19 @@ my $html = <<'END_HTML';
     recolorAllClutterAndUpdateStatus();
     syncCgiUrl();
   }
+
+  function setUnits(newUnit) {
+    if (LINK.units === newUnit) return;
+    LINK.units = newUnit;
+    syncUnitUi(true);
+    updateMetaBanner();
+    updateTowersAndBeamEntities();
+    recolorAllClutterAndUpdateStatus();
+    syncCgiUrl();
+  }
+
+  btnUnitM.onclick  = function () { setUnits('m'); };
+  btnUnitFt.onclick = function () { setUnits('ft'); };
 
   inFreq.addEventListener('input',  function () { applyLinkParameters(false); });
   inH1.addEventListener('input',    function () { applyLinkParameters(false); });
@@ -1501,9 +1755,10 @@ my $html = <<'END_HTML';
   document.getElementById('btnRx').onclick    = function () { progress = 1.0; slider.value = 1000; pctLbl.textContent = '100.0%'; viewFromEndpoint(1.0, 0.75); };
   document.getElementById('btnOver').onclick  = function () { stopFly(); viewOverview(); };
   document.getElementById('btnReset').onclick = function () {
-    inFreq.value = INIT_PARAMS.freqGhz;
-    inH1.value   = INIT_PARAMS.h1;
-    inH2.value   = INIT_PARAMS.h2;
+    LINK.freqGhz = INIT_PARAMS.freqGhz;
+    LINK.h1      = INIT_PARAMS.h1;
+    LINK.h2      = INIT_PARAMS.h2;
+    syncUnitUi(true);
     applyLinkParameters(true);
   };
   document.getElementById('btnSave').onclick  = saveScreenJpeg;
@@ -1518,7 +1773,10 @@ my $html = <<'END_HTML';
   document.getElementById('chkClutter').onchange = function (e) {
     if (treePrimitive)   treePrimitive.show   = e.target.checked;
     if (fbBldgPrimitive) fbBldgPrimitive.show = e.target.checked;
-    if (e.target.checked && !satClutterBuilt) { LINK.clutterAuto = true; runClutterPipeline(); }
+    if (e.target.checked && !clutterBuilt) { LINK.clutterAuto = true; runClutterPipeline(); }
+  };
+  document.getElementById('chkNlcdMap').onchange = function (e) {
+    if (nlcdOverlayLayer) nlcdOverlayLayer.show = e.target.checked;
   };
 
   viewer.scene.canvas.addEventListener('pointerdown', stopFly);
@@ -1532,27 +1790,142 @@ my $html = <<'END_HTML';
 </html>
 END_HTML
 
-$html =~ s/__TITLE__/$title_str/g;
-$html =~ s/__BANNER_TITLE__/$h_banner/g;
-$html =~ s/__LOGO_HTML__/$logo_html/g;
-$html =~ s/__HUD_TITLE__/$hud_title/g;
-$html =~ s/__LINK_JSON__/$link_json/g;
-$html =~ s/__CLUTTER_CHK__/$clutter_chk/g;
-$html =~ s/__OSM_CHK__/$osm_chk/g;
+my %tpl = (
+    __TITLE__        => $title_str,
+    __BANNER_TITLE__ => $h_banner,
+    __LOGO_HTML__    => $logo_html,
+    __HUD_TITLE__    => $hud_title,
+    __LINK_JSON__    => $link_json,
+    __CLUTTER_CHK__  => $clutter_chk,
+    __OSM_CHK__      => $osm_chk,
+);
+$html =~ s/(__[A-Z0-9_]+__)/exists $tpl{$1} ? $tpl{$1} : $1/ge;
 
-print "Content-Type: text/html; charset=UTF-8\r\n\r\n" if $is_cgi;
+if ($is_cgi) {
+    print "Content-Type: text/html; charset=UTF-8\r\n"
+        . "X-Content-Type-Options: nosniff\r\n"
+        . "X-Frame-Options: SAMEORIGIN\r\n"
+        . "Referrer-Policy: strict-origin-when-cross-origin\r\n\r\n";
+}
 print $html;
 
 # ---------------- Perl Helpers ----------------
 
+sub send_cgi_error {
+    my ($code, $reason, $msg) = @_;
+    print "Status: $code $reason\r\n"
+        . "Content-Type: text/plain; charset=UTF-8\r\n"
+        . "X-Content-Type-Options: nosniff\r\n\r\n$msg\n";
+    exit 0;
+}
+
+sub print_cgi_json_headers {
+    my ($code, $reason) = @_;
+    print "Status: $code $reason\r\n"
+        . "Content-Type: application/json; charset=UTF-8\r\n"
+        . "X-Content-Type-Options: nosniff\r\n"
+        . "Referrer-Policy: strict-origin-when-cross-origin\r\n\r\n";
+}
+
+sub cache_writable_dir {
+    my ($base, $sub) = @_;
+    return undef unless defined $base && length $base;
+    return undef unless -d $base && -o $base;
+    my $dir = "$base/$sub";
+    eval { make_path($dir, { mode => 0700 }) unless -d $dir; };
+    return (-d $dir && -o $dir) ? $dir : undef;
+}
+
+sub cache_has_room {
+    my ($base) = @_;
+    my $count = 0;
+    if (opendir my $dh, $base) {
+        while (readdir $dh) { $count++; return 0 if $count > $MAX_CACHE_FILES; }
+        closedir $dh;
+    }
+    return 1;
+}
+
+sub handle_fetch_nlcd {
+    my ($qp, $cache) = @_;
+    my $z  = $qp->{z};
+    my $tx = $qp->{x};
+    my $ty = $qp->{y};
+
+    if (!defined $z || !defined $tx || !defined $ty
+        || $z  !~ /^\d{1,2}$/ || $tx !~ /^\d{1,6}$/ || $ty !~ /^\d{1,6}$/
+        || $z < 8 || $z > 14) {
+        send_cgi_error(400, 'Bad Request', 'Invalid NLCD tile coordinates.');
+    }
+    my $n = 2 ** $z;
+    if ($tx >= $n || $ty >= $n) {
+        send_cgi_error(400, 'Bad Request', 'Tile out of range.');
+    }
+
+    # Restrict requests to CONUS bounds so MRLC GeoServer is not queried for ocean/foreign tiles
+    my $lon_c  = ($tx + 0.5) / $n * 360.0 - 180.0;
+    my $y_norm = PI * (1.0 - 2.0 * ($ty + 0.5) / $n);
+    my $sinh_y = (exp($y_norm) - exp(-$y_norm)) * 0.5;
+    my $lat_c  = atan2($sinh_y, 1.0) * 180.0 / PI;
+    if ($lon_c < -131 || $lon_c > -63 || $lat_c < 21 || $lat_c > 51) {
+        send_cgi_error(404, 'Not Found', 'Outside CONUS NLCD coverage.');
+    }
+
+    my $dir = cache_writable_dir($cache, "nlcd21/$z/$tx");
+    my $cf  = defined($dir) ? "$dir/$ty.png" : undef;
+    my $png;
+
+    if (defined($cf) && -f $cf && -s $cf) {
+        if (open my $fh, '<:raw', $cf) { local $/; $png = <$fh>; close $fh; }
+    }
+    if (!defined $png) {
+        my $origin = 20037508.342789244;
+        my $tile_m = (2.0 * $origin) / $n;
+        my $minx   = -$origin + $tx * $tile_m;
+        my $maxx   = -$origin + ($tx + 1) * $tile_m;
+        my $maxy   =  $origin - $ty * $tile_m;
+        my $miny   =  $origin - ($ty + 1) * $tile_m;
+
+        my $url = sprintf(
+            '%s?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=NLCD_2021_Land_Cover_L48'
+          . '&STYLES=&SRS=EPSG:3857&BBOX=%.2f,%.2f,%.2f,%.2f&WIDTH=256&HEIGHT=256'
+          . '&FORMAT=image/png&TRANSPARENT=TRUE',
+            $NLCD_WMS_URL, $minx, $miny, $maxx, $maxy
+        );
+        my $ua_nlcd = LWP::UserAgent->new(
+            timeout  => 12,
+            max_size => 2_000_000,
+            agent    => 'RFLink3DViewer/1.11 (perl-cgi-rf-tool)',
+        );
+        my $resp = $ua_nlcd->get($url);
+        if ($resp->is_success && substr($resp->content, 0, 8) eq "\x89PNG\r\n\x1a\n") {
+            $png = $resp->content;
+            if (defined($cf) && cache_has_room($dir) && open my $fh, '>:raw', $cf) {
+                print $fh $png;
+                close $fh;
+            }
+        }
+    }
+
+    if (defined $png) {
+        print "Status: 200 OK\r\n"
+            . "Content-Type: image/png\r\n"
+            . "Cache-Control: public, max-age=86400\r\n"
+            . "X-Content-Type-Options: nosniff\r\n\r\n";
+        binmode STDOUT;
+        print $png;
+    } else {
+        send_cgi_error(502, 'Bad Gateway', 'NLCD tile unavailable.');
+    }
+}
+
 sub fetch_osm_cached {
     my ($ua, $la1, $lo1, $la2, $lo2, $dist_m, $cache) = @_;
     my $key = sprintf('%.4f_%.4f_%.4f_%.4f', $la1, $lo1, $la2, $lo2);
-    my $dir = "$cache/osm";
-    eval { make_path($dir) unless -d $dir; };
-    my $cf = "$dir/$key.json";
+    my $dir = cache_writable_dir($cache, 'osm');
+    my $cf  = defined($dir) ? "$dir/$key.json" : undef;
 
-    if (-f $cf && -s $cf && (time - (stat($cf))[9]) < 86400) {
+    if (defined($cf) && -f $cf && -s $cf && (time - (stat($cf))[9]) < 86400) {
         if (open my $fh, '<:raw', $cf) {
             local $/; my $d = <$fh>; close $fh;
             return $d if $d =~ /"(?:features|elements)"/;
@@ -1571,7 +1944,7 @@ sub fetch_osm_cached {
     );
     my $pp = $ua->post('https://postpass.geofabrik.de/api/0.2/interpreter', { data => $sql });
     if ($pp->is_success && $pp->content =~ /"FeatureCollection"/) {
-        if (-d $dir && open my $fh, '>:raw', $cf) { print $fh $pp->content; close $fh; }
+        if (defined($cf) && cache_has_room($dir) && open my $fh, '>:raw', $cf) { print $fh $pp->content; close $fh; }
         return $pp->content;
     }
 
@@ -1591,7 +1964,7 @@ sub fetch_osm_cached {
         next if $seen{$box}++;
         push @clauses, qq{way["building"]($box);};
     }
-    my $ql = '[out:json][timeout:18];(' . join('', @clauses) . ');out body geom;';
+    my $ql = '[out:json][timeout:10];(' . join('', @clauses) . ');out body geom;';
 
     for my $ep (
         'https://maps.vk.com/osm/tools/overpass/api/interpreter',
@@ -1599,7 +1972,7 @@ sub fetch_osm_cached {
     ) {
         my $resp = $ua->post($ep, { data => $ql });
         if ($resp->is_success && $resp->content =~ /"elements"/) {
-            if (-d $dir && open my $fh, '>:raw', $cf) { print $fh $resp->content; close $fh; }
+            if (defined($cf) && cache_has_room($dir) && open my $fh, '>:raw', $cf) { print $fh $resp->content; close $fh; }
             return $resp->content;
         }
     }
@@ -1624,7 +1997,7 @@ sub parse_query_string {
 
 sub num_param {
     my ($v) = @_;
-    return undef unless defined $v && $v =~ /^\s*([+-]?\d+(?:\.\d+)?)\s*$/;
+    return undef unless defined $v && length($v) <= 24 && $v =~ /^\s*([+-]?\d+(?:\.\d+)?)\s*$/;
     return 0.0 + $1;
 }
 
@@ -1636,12 +2009,12 @@ sub clean_label {
     return length($s) ? $s : 'Site';
 }
 
-sub clean_url {
+sub clean_same_origin_url {
     my ($u) = @_;
     $u =~ s/^\s+|\s+$//g;
-    $u =~ s/[\x00-\x1f\x7f"'<>]//g;
-    return '' unless $u =~ m{^(?:https?://|/[^/])}i;
-    return substr($u, 0, 300);
+    $u =~ s/[\x00-\x1f\x7f"'<>\\]//g;
+    return '' unless $u =~ m{^/[A-Za-z0-9_.\-/]+(?:\?[A-Za-z0-9_=&.\-]+)?$};
+    return substr($u, 0, 250);
 }
 
 sub html_esc {
@@ -1687,22 +2060,29 @@ sub bearing_rad {
 sub sample_terrarium_m {
     my ($ua, $z, $lat, $lon, $cache, $mem) = @_;
     my ($gx, $gy) = latlon_to_pixel($lat, $lon, $z);
-    my ($tx, $ty) = (floor($gx / 256), floor($gy / 256));
-    my ($px, $py) = (int($gx) - $tx * 256, int($gy) - $ty * 256);
+    my $n  = 2 ** $z;
+    my $tx = ((floor($gx / 256) % $n) + $n) % $n;
+    my $ty = floor($gy / 256);
+    $ty = 0      if $ty < 0;
+    $ty = $n - 1 if $ty >= $n;
+    my $px = int($gx) - floor($gx / 256) * 256;
+    my $py = int($gy) - $ty * 256;
+    $px = 0 if $px < 0; $px = 255 if $px > 255;
+    $py = 0 if $py < 0; $py = 255 if $py > 255;
+
     my $key = "$z/$tx/$ty";
     if (!exists $mem->{$key}) {
-        my $dir = "$cache/terrarium/$z/$tx";
-        eval { make_path($dir) unless -d $dir; };
-        my $cf = "$dir/$ty.tile";
+        my $dir = cache_writable_dir($cache, "terrarium/$z/$tx");
+        my $cf  = defined($dir) ? "$dir/$ty.tile" : undef;
         my $data;
-        if (-f $cf && -s $cf) {
+        if (defined($cf) && -f $cf && -s $cf) {
             if (open my $fh, '<:raw', $cf) { local $/; $data = <$fh>; close $fh; }
         } else {
             (my $u = $TERRARIUM_URL) =~ s/\{z\}/$z/; $u =~ s/\{x\}/$tx/; $u =~ s/\{y\}/$ty/;
             my $resp = $ua->get($u);
             if ($resp->is_success) {
                 $data = $resp->content;
-                if (-d $dir && open my $fh, '>:raw', $cf) { print $fh $data; close $fh; }
+                if (defined($cf) && cache_has_room($dir) && open my $fh, '>:raw', $cf) { print $fh $data; close $fh; }
             }
         }
         $mem->{$key} = (defined $data && substr($data,0,8) eq "\x89PNG\r\n\x1a\n")
