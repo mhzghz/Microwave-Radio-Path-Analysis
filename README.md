@@ -87,22 +87,24 @@ It is available here as 'splat-hd.tgz': https://archive.org/details/sdf-hd
 
 **v3.0 now as some AI slop!**
 
-These below options may require running 'cpanm GD LWP::UserAgent LWP::Protocol::https'
+These below options may require running: `cpanm GD LWP::UserAgent LWP::Protocol::https`
 
-Move 'rf_link_report.pl' to /usr/local/bin and run 'chmod +x /usr/local/bin/rf_link_report.pl'
+Move `rf_link_report.pl` to `/usr/local/bin` and run `chmod +x /usr/local/bin/rf_link_report.pl`
 
-You can run '/usr/local/bin/rf_link_report.pl --help' to see the parameters you can tweak.
+You can run `/usr/local/bin/rf_link_report.pl --help` via the command line to see the parameters you can tweak.
 
-This generates a satellite overview of the microwave path, along with an attempt at calculating the correct "clutter" heights from the satellite photo. 
+This generates a cool satellite overview of the microwave path, along with an attempt at calculating the correct "clutter" heights from the satellite photo. 
 
-It's not as accurate as the proper NLCD data, but it took like 30 seconds to make...
+It's not as accurate as the proper U.S. National Land Clutter Data, but it took like 30 seconds to make...
 
 ![Example satellite land profile](rf_report_topo.jpg)
 
-Move 'rf3d.cgi' into '/www/cgi-bin' and 'chmod +x rf3d.cgi'
+Move `rf3d.cgi` into `/www/cgi-bin` and `chmod +x rf3d.cgi`
 
-You'll need to update 'path.cgi' so the URL points to your sever and the location of 'rf3d.cgi'
+You'll need to update `path.cgi` so the URL points to your sever and the location of `rf3d.cgi`
 
-The CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (with real OSM building footprints + satellite vegetation + 3D Fresnel tubes), including another attempt at "clutter" height generation.
+Optionally, run `mkdir /var/cache/rf3d` and `chown` to `www-data` or equiv. (and `chmod 700`) to cache the image tiles.
+
+This CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (with real OSM building footprints + satellite vegetation + 3D Fresnel tubes), including another attempt at "clutter" height generation from OpenStreetMaps.
 
 [***Try it out!***](http://gbppr.ddns.net/cgi-bin/rf3d.cgi?lat1=44.526944&lon1=-88.043056&h1=7.62&name1=TX&lat2=44.501111&lon2=-87.947500&h2=4.57&name2=RX&freq=2.4670&k=1.33)
