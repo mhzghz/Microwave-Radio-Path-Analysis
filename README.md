@@ -108,3 +108,7 @@ Optionally, run `mkdir /var/cache/rf3d` and `chown` to `www-data` or equiv. (and
 This CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (with real OSM building footprints + satellite vegetation + 3D Fresnel tubes), including another attempt at proper "clutter" height generation from OpenStreetMap and NLCD data!
 
 [***Try it out!***](http://gbppr.ddns.net/cgi-bin/rf3d.cgi?lat1=44.526944&lon1=-88.043056&h1=7.62&name1=TX&lat2=44.501111&lon2=-87.947500&h2=4.57&name2=RX&freq=2.4670&k=1.33)
+
+![Example RF3D Profile #1](rf3d_TX_to_RX-1.jpg)
+
+![Example RF3D Profile #2](rf3d_TX_to_RX-2.jpg)
