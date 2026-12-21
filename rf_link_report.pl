@@ -1,4 +1,13 @@
 #!/usr/bin/perl
+
+## --> Microwave Radio Path Analysis - Satellite Overview, rf_link_report.pl
+## --> Green Bay Professional Packet Radio, www.gbppr.net
+#
+# Visit 'www.gbppr.net/splat' for more information.
+#
+## This file Copyright 2003,2026 <contact@gbppr.net> under the GPL.
+## NO WARRANTY.  Please send bug reports / patches. | Human + AI (Gemini)
+
 use strict;
 use warnings;
 use Getopt::Long qw(GetOptions);
@@ -8,7 +17,7 @@ use LWP::UserAgent;
 use GD;
 
 use constant PI             => 4 * atan2(1, 1);
-use constant EARTH_RADIUS_M => 6_371_000.0;
+use constant EARTH_RADIUS_M => 6_378_137.0;   # Earth radius in meters: 6_378_137.0 (WGS84) or 6_371_000.0 (mean)
 use constant C_GHZ_M        => 0.299792458;
 
 my %LAYERS = (
