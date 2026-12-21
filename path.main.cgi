@@ -2,9 +2,11 @@
 
 ## --> Microwave Radio Path Analysis, path.main.cgi
 ## --> Green Bay Professional Packet Radio, www.gbppr.net
-
-## This file Copyright 2003 <contact@gbppr.net> under the GPL
-## NO WARRANTY. Please send bug reports / patches / reports.
+#
+# Visit 'www.gbppr.net/splat' for more information.
+#
+## This file Copyright 2003-2026 <contact@gbppr.net> under the GPL.                                                                                                                          
+## NO WARRANTY.  Please send bug reports / patches. | Human + AI (Gemini)
 
 ## Program Setup
 #
@@ -1004,7 +1006,7 @@ print <<EOF;
 <p><b><u>Notes</u></b></p>
 
 <blockquote>
-<p><b><font color="red">EXPERIMENTAL - WORK IN PROGRESS - MAY GIVE WEIRD RESULTS</font></b></p>
+<p><b><font color="red">EXPERIMENTAL - CONTINUOUS WORK IN PROGRESS - MAY GIVE WEIRD RESULTS - THIS IS JUST FOR FUN!!!!</font></b></p>
 
 <p><a href="http://www.gbppr.net/splat/path.html">Microwave Radio Path Analysis Notes</a>&nbsp;&nbsp;<tt>&lt;---</tt> <i><b>Read this first!</b></i></p>
 
@@ -1065,14 +1067,16 @@ print <<EOF;
 
 <p>20.)&nbsp;&nbsp;Here is a good overview of Longley-Rice <a href="https://www.softwright.com/faq/support/longley_rice_variability.html">Time Variability</a>.</p>
 
-<p>21.)&nbsp;&nbsp;<b>Low / Fast</b> uses 3 arc-second resolution <a href="https://en.wikipedia.org/wiki/Shuttle_Radar_Topography_Mission">Shuttle Radar Topography Mission</a> elevation data.&nbsp;&nbsp;<b>High / Slow</b> uses <a href="https://en.wikipedia.org/wiki/Advanced_Spaceborne_Thermal_Emission_and_Reflection_Radiometer">ASTER Global Digital Elevation</a> (v3) terrain models.&nbsp;&nbsp;This 30-meter terrain data is higher quality, and even includes the missing SRTM latitudes.&nbsp;&nbsp;The only problem is the plotting time is quite long.&nbsp;&nbsp;Switch to <b>High / Slow</b> option if you get an error message stating the terrain data files are missing.</p>
+<p>21.)&nbsp;&nbsp;<b>Low / Fast</b> uses 3 arc-second resolution <a href="https://en.wikipedia.org/wiki/Shuttle_Radar_Topography_Mission">Shuttle Radar Topography Mission</a> elevation data.&nbsp;&nbsp;<b>High / Slow</b> uses <a href="https://en.wikipedia.org/wiki/Advanced_Spaceborne_Thermal_Emission_and_Reflection_Radiometer">ASTER Global Digital Elevation</a> (v3) terrain models.&nbsp;&nbsp;This 30-meter terrain data is higher quality, and even includes the missing SRTM latitudes.&nbsp;&nbsp;The only problem is the plotting time is quite long.&nbsp;&nbsp;Switch to <b>High / Slow</b> option if you get an error message stating the terrain data files are missing.&nbsp;&nbsp;Buy me a faster computer if you don't like it.</p>
 
-<p>22.)&nbsp;&nbsp;Adds additional height to the plotted Earth terrain profile based on the results in the 2021 U.S. National Land Cover Database.&nbsp;&nbsp;The added heights are just educated guesses and <i>not</i> the actual height of the obstacles.</p>
+<p>22.)&nbsp;&nbsp;Adds additional height to the plotted Earth terrain profile based on the results in the 2021 <a href="https://www.usgs.gov/centers/eros/science/national-land-cover-database">U.S. National Land Cover Database</a> (NLCD).&nbsp;&nbsp;The added heights are just educated guesses and <i>not</i> the actual height of the obstacles.&nbsp;&nbsp;The fancy AI script attempts to calculate clutter based on satellite imagery.&nbsp;&nbsp;Currently covers the U.S. only.</p>
 </blockquote>
 
 <p>Plotting done using <a href="http://www.gbppr.net/splat">SPLAT! v2.0</a> by <a href="http://www.qsl.net/kd2bd">John A. Magliacane</a> (KD2BD) and <a href="https://github.com/hoche/splat">hoche</a>.</p>
 
 <p>The Elevation Profile displays the elevation and depression angles resulting from the terrain between the receiver's location and the transmitter site from the perspective of the receiver's location.&nbsp;&nbsp;A second trace is plotted between the left-side of the graph (receiver's location) and the location of the transmitting antenna on the right.&nbsp;&nbsp;This trace illustrates the elevation angle required for a line-of-sight path to exist between the receiver and transmitter locations.&nbsp;&nbsp;If the trace intersects the elevation profile at any point on the graph, then this is an indication that a line-of-sight path <i>does not</i> exist under the conditions given, and the obstructions can be clearly identified on the graph at the point(s) of intersection.</p>
+
+<p>A grazing reflection (dashed plot) adds a 180&deg; (&pi;) phase flip, potentialy resulting in destructive multi-path interference.&nbsp;&nbsp;Even Fresnel zones (N &approx; 2, 4, 6...) give deep destructive nulls, while odd zones (N &approx; 1, 3, 5...) give upfades.&nbsp;&nbsp;Surface reflection coefficients are from NLCD 2021 (e.g., Open Water &approx;0.90, Wetlands/Ice &approx;0.65, Barren/Cropland &approx;0.35, Developed &approx;0.25, Forest &approx;0.05, etc.).&nbsp;&nbsp;With water being the best reflector (1) and deep forest/rough clutter being the worst (0).&nbsp;&nbsp;The "reflection point" is highly dependant on your antenna's radiation pattern.&nbsp;&nbsp;Your antenna may still "see" a reflection point, even with a narrower beamwidth.&nbsp;&nbsp;Based on GTE Lenkurt (1970).</p>
 
 <p>AGL- Above Ground Level.&nbsp;&nbsp;Height above common ground to the midpoint of the radiating antenna.&nbsp;&nbsp;AMSL - Above Mean Sea Level.&nbsp;&nbsp;Height referenced above sea level, or zero elevation.</p>
 
