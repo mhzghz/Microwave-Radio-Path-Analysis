@@ -8519,7 +8519,11 @@ elsif ($do_div eq "yes") {
 
 print "<br><br><a href=\"tmp/$mon-$mday/$RAN/$outpdf\" target=\"_blank\"><b>Microwave Radio Path Analysis PDF Report</b></a>\n";
 
-print "<br><br><a href=\"tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name.kml\"><b>Google Earth KML File</b></a>\n";
+system("/usr/local/bin/splat_kml_to_3d.py --tx-name $tx_name --rx-name $rx_name --tx-ground $tx_elv_ft --rx-ground $rx_elv_ft --tx-agl $tx_ant_ht_ft --rx-agl $rx_ant_ht_ft --units feet -f $frq_mhz -k $k_dec -o $tx_name-to-$rx_name-3D.kml $tx_name-to-$rx_name.kml");
+
+print "<p><a href=\"tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name-3D.kml\"><b>Google Earth KML File</b></a></p>\n";
+
+print "<p><a href=\"http://gbppr.ddns.net/view3d.cgi?kml=/cgi-bin/tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name-3D.kml\" target=\"_blank\" rel=\"noopener\"><b>View 'GBPPR 3D Microwave Radio Path Analysis' in Browser</b></a></p>\n";
 
 print "<br><br><b>Links to USGS topoView :&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT1/$LON1_geo\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT2/$LON2_geo\">$rx_name</a></b>\n";
 

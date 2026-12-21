@@ -1,4 +1,9 @@
 #!/usr/bin/perl
+
+# GBPPR 3D Microwave Radio Path Analysis
+#
+# Optional: free token from https://ion.cesium.com/ for 3D terrain + OSM 3D Buildings
+
 use strict;
 use warnings;
 use File::Basename qw(dirname basename);
@@ -64,7 +69,7 @@ if ($params{raw} || $params{download}) {
 
 # Optional: free token from https://ion.cesium.com/ for 3D terrain + OSM 3D Buildings
 #my $ION_TOKEN = "";
-my $ION_TOKEN = "eyJhbGciOiJIUzI1...";
+my $ION_TOKEN = "eyJhbGciOiJIUzI1NiI...............";
 
 my $enc_kml = url_encode($kml);
 my $raw_url = "/cgi-bin/view3d.cgi?kml=$enc_kml&raw=1";
@@ -81,7 +86,7 @@ print <<"CFG";
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>3D RF Path Viewer</title>
+  <title>GBPPR 3D Microwave Radio Path Analysis</title>
   <script>
     window.VIEW3D_CONFIG = {
       rawUrl: "$raw_url",
@@ -128,7 +133,7 @@ print <<'HTML';
 </head>
 <body>
   <div id="panel">
-    <h3>3D RF Profile</h3>
+    <h3>GBPPR 3D Microwave Radio Path Analysis</h3>
     <div id="pathDist">Path: calculating...</div>
 
     <div class="row">
