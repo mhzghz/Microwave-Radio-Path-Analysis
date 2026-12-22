@@ -23,10 +23,57 @@ sub url_encode {
     return $s;
 }
 
+sub fetch_https_bytes {
+    my ($url) = @_;
+    if (eval { require HTTP::Tiny; require IO::Socket::SSL; 1 }) {
+        my $res = HTTP::Tiny->new(timeout => 15)->get($url);
+        return ($res->{success}, $res->{content}) if $res->{success};
+    }
+    if (open my $cfh, '-|', 'curl', '-fsSL', '--max-time', '15', $url) {
+        binmode $cfh;
+        local $/;
+        my $data = <$cfh>;
+        close $cfh;
+        return ($? == 0 && defined $data, $data);
+    }
+    return (0, undef);
+}
+
 my %params;
 for my $pair (split /&/, ($ENV{QUERY_STRING} // '')) {
     my ($k, $v) = split /=/, $pair, 2;
     $params{url_decode($k)} = url_decode($v);
+}
+
+# Server-side proxy for ONE NLCD 2021 PNG covering the path bounding box (avoids browser CORS)
+if ($params{nlcd_corridor}) {
+    my $bbox = $params{bbox} // '';
+    if ($bbox !~ m{^([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?),([+-]?\d+(?:\.\d+)?)$}) {
+        print "Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid bbox.\n";
+        exit;
+    }
+    my ($min_lon, $min_lat, $max_lon, $max_lat) = ($1, $2, $3, $4);
+    if ($min_lon >= $max_lon || $min_lat >= $max_lat) {
+        print "Status: 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nInvalid bbox bounds.\n";
+        exit;
+    }
+
+    my $wms_url = "https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms"
+        . "?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap"
+        . "&LAYERS=NLCD_2021_Land_Cover_L48&STYLES="
+        . "&SRS=EPSG:4326&BBOX=$min_lon,$min_lat,$max_lon,$max_lat"
+        . "&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+
+    my ($ok, $png) = fetch_https_bytes($wms_url);
+    if (!$ok || !$png || substr($png, 0, 8) ne "\x89PNG\r\n\x1a\n") {
+        print "Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nFailed to fetch NLCD data from mrlc.gov.\n";
+        exit;
+    }
+
+    print "Content-Type: image/png\r\nCache-Control: max-age=3600\r\n\r\n";
+    binmode STDOUT;
+    print $png;
+    exit;
 }
 
 my $kml = $params{kml} // '';
@@ -67,9 +114,10 @@ if ($params{raw} || $params{download}) {
     exit;
 }
 
-# Optional: free token from https://ion.cesium.com/ for 3D terrain + OSM 3D Buildings
+# Optional: free token from https://ion.cesium.com/ for Cesium World Terrain + OSM 3D Buildings.
+# Leave empty "" to use public Esri 3D Terrain + Esri Satellite Imagery (no token required).
 #my $ION_TOKEN = "";
-my $ION_TOKEN = "eyJhbGciOiJIUzI1NiI...............";
+my $ION_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5c.....";
 
 my $enc_kml = url_encode($kml);
 my $raw_url = "/cgi-bin/view3d.cgi?kml=$enc_kml&raw=1";
@@ -103,8 +151,9 @@ print <<'HTML';
     html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; }
     #panel {
       position: absolute; top: 10px; left: 10px; z-index: 10;
-      background: rgba(24, 24, 28, 0.90); color: #f0f0f0; padding: 10px 12px;
-      border-radius: 8px; font: 13px/1.4 sans-serif; width: 265px;
+      background: rgba(24, 24, 28, 0.92); color: #f0f0f0; padding: 10px 12px;
+      border-radius: 8px; font: 13px/1.4 sans-serif; width: 270px;
+      max-height: calc(100vh - 24px); overflow-y: auto;
       box-shadow: 0 2px 10px rgba(0,0,0,0.45);
     }
     #panel h3 { margin: 0 0 4px 0; font-size: 14px; }
@@ -112,15 +161,32 @@ print <<'HTML';
     .row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; }
     .row label { font-size: 12px; color: #ccc; }
     .row input[type="number"], .row select {
-      width: 95px; padding: 3px 6px; border-radius: 4px; border: 1px solid #555;
+      width: 88px; padding: 3px 6px; border-radius: 4px; border: 1px solid #555;
       background: #1e1e24; color: #fff; font-size: 12px; text-align: right;
     }
-    .row select { text-align: left; width: 109px; }
+    .row select { text-align: left; width: 102px; }
     .row input[type="range"] { width: 105px; }
     .ground-note { font-size: 11px; color: #9aa0a6; margin: -3px 0 6px 0; text-align: right; }
     .divider { border-top: 1px solid #3c4043; margin: 8px 0; }
-    .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #ddd; margin-bottom: 5px; }
-    .check-row.disabled { color: #777; }
+    .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #ddd; margin-bottom: 5px; cursor: pointer; }
+    .check-row.disabled { color: #777; cursor: default; }
+    #clutterStatus { font-size: 11px; color: #9aa0a6; margin: -2px 0 6px 20px; }
+    #clutterToggle {
+      background: none; border: 0; color: #8ab4f8; font-size: 12px; padding: 2px 0;
+      cursor: pointer; text-align: left; width: 100%;
+    }
+    #clutterToggle:hover { text-decoration: underline; }
+    #clutterMenu {
+      display: none; margin-top: 6px; padding: 6px 8px;
+      background: rgba(255,255,255,0.04); border-radius: 6px; border: 1px solid #3c4043;
+    }
+    .clutter-item { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 6px; }
+    .clutter-item label { font-size: 11px; color: #ccc; display: flex; align-items: center; gap: 5px; }
+    .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; border: 1px solid rgba(255,255,255,0.3); }
+    .clutter-item input {
+      width: 58px; padding: 2px 4px; border-radius: 4px; border: 1px solid #555;
+      background: #1e1e24; color: #fff; font-size: 11px; text-align: right;
+    }
     .btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .btns button {
       flex: 1 1 auto; background: #2b7de9; color: #fff; border: 0; padding: 6px 8px;
@@ -129,12 +195,49 @@ print <<'HTML';
     .btns button:hover { background: #1f66c4; }
     .btns button.secondary { background: #3c4043; }
     .btns button.secondary:hover { background: #52575b; }
+
+    /* 2D Elevation & Fresnel Profile Overlay */
+    #profileBox {
+      position: absolute; left: 304px; right: 12px; bottom: 12px; height: 185px; z-index: 10;
+      background: rgba(20, 22, 27, 0.90); color: #f0f0f0;
+      border-radius: 8px; border: 1px solid #3c4043;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.55);
+      display: flex; flex-direction: column; overflow: hidden;
+      font: 12px/1.3 sans-serif;
+    }
+    #profileBox.collapsed { height: auto; left: auto; width: auto; }
+    #profileHeader {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 5px 10px; background: rgba(255,255,255,0.04); border-bottom: 1px solid #3c4043;
+    }
+    #profileBox.collapsed #profileHeader { border-bottom: 0; }
+    #profileTitle { font-weight: bold; font-size: 12px; color: #e8eaed; }
+    #profileClearance { font-size: 11px; padding: 1px 7px; border-radius: 10px; font-weight: 600; }
+    #profileClearance.clear { background: rgba(52, 168, 83, 0.22); color: #81c995; }
+    #profileClearance.blocked { background: rgba(234, 67, 53, 0.25); color: #f28b82; }
+    #profileHideBtn {
+      background: #3c4043; color: #fff; border: 0; border-radius: 4px;
+      padding: 2px 8px; font-size: 11px; cursor: pointer;
+    }
+    #profileHideBtn:hover { background: #52575b; }
+    #profileWrap { position: relative; flex: 1 1 auto; width: 100%; height: 100%; }
+    #profileBox.collapsed #profileWrap { display: none; }
+    #profileCanvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+    #profileTip {
+      display: none; position: absolute; top: 6px; right: 10px; pointer-events: none;
+      background: rgba(15, 16, 20, 0.88); border: 1px solid #555; border-radius: 4px;
+      padding: 4px 8px; font-size: 11px; color: #eee; white-space: nowrap;
+    }
+    @media (max-width: 780px) {
+      #panel { max-height: calc(100vh - 205px); }
+      #profileBox { left: 10px; height: 165px; }
+    }
   </style>
 </head>
 <body>
   <div id="panel">
     <h3>GBPPR 3D Microwave Radio Path Analysis</h3>
-    <div id="pathDist">Path: calculating...</div>
+    <div id="pathDist">Path: loading...</div>
 
     <div class="row">
       <label for="unitsSel">Units</label>
@@ -163,17 +266,36 @@ print <<'HTML';
 
     <div class="row">
       <label for="fzInput">Fresnel (%)</label>
-      <input id="fzInput" type="number" step="5" min="1" max="200">
+	  <select id="fzInput"></select>
     </div>
 
     <div class="divider"></div>
 
     <label class="check-row">
+      <input type="checkbox" id="clutter3dChk">
+      <span>3D Clutter Objects (NLCD)</span>
+    </label>
+    <div id="clutterStatus"></div>
+
+    <button id="clutterToggle" type="button">Edit Clutter Heights ▸</button>
+    <div id="clutterMenu">
+      <div id="clutterInputs"></div>
+      <div class="btns" style="margin-top:6px;">
+        <button id="applyClutterBtn" type="button">Update Clutter</button>
+      </div>
+    </div>
+
+    <label class="check-row" style="margin-top:6px;">
+      <input type="checkbox" id="clipGlobeChk" checked>
+      <span>Clip Map to Path Area (Fast)</span>
+    </label>
+
+    <label class="check-row">
       <input type="checkbox" id="nlcdChk">
-      <span>NLCD 2021 Clutter Overlay</span>
+      <span>NLCD 2021 Map Overlay</span>
     </label>
     <div class="row" id="nlcdAlphaRow" style="display:none;">
-      <label for="nlcdAlpha">Clutter Opacity</label>
+      <label for="nlcdAlpha">Overlay Opacity</label>
       <input id="nlcdAlpha" type="range" min="0.1" max="1.0" step="0.05" value="0.55">
     </div>
 
@@ -186,7 +308,21 @@ print <<'HTML';
       <button id="applyBtn" type="button">Apply</button>
       <button id="zoomBtn" type="button" class="secondary">Reset View</button>
       <button id="dlBtn" type="button" class="secondary">Download KML</button>
-	  <button id="shotBtn" type="button" class="secondary">Save JPEG</button>
+      <button id="shotBtn" type="button" class="secondary">Save JPEG</button>
+    </div>
+  </div>
+
+  <div id="profileBox">
+    <div id="profileHeader">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <span id="profileTitle">2D Elevation &amp; Fresnel Profile (k=4/3)</span>
+        <span id="profileClearance" class="clear">Sampling terrain...</span>
+      </div>
+      <button id="profileHideBtn" type="button">Hide ▾</button>
+    </div>
+    <div id="profileWrap">
+      <canvas id="profileCanvas"></canvas>
+      <div id="profileTip"></div>
     </div>
   </div>
 
@@ -201,81 +337,27 @@ print <<'HTML';
       const M_TO_MI = 1 / 1609.344;
       const K_FACTOR = 4.0 / 3.0;
       const STEPS = 200;
+      const PROF_STEPS = 120;
 
-	  const viewerOptions = {
-        animation: false,
-        timeline: false,
-        contextOptions: {
-          webgl: {
-            preserveDrawingBuffer: true
-          }
-        }
-      };
-      if (cfg.ionToken) {
-        Cesium.Ion.defaultAccessToken = cfg.ionToken;
-        viewerOptions.terrain = Cesium.Terrain.fromWorldTerrain();
-      } else {
-        viewerOptions.baseLayerPicker = false;
-        viewerOptions.geocoder = false;
-        viewerOptions.baseLayer = new Cesium.ImageryLayer(
-          new Cesium.OpenStreetMapImageryProvider({ url: "https://tile.openstreetmap.org/" })
-        );
-      }
-
-      const viewer = new Cesium.Viewer("cesiumContainer", viewerOptions);
-      if (cfg.ionToken) {
-        viewer.scene.globe.depthTestAgainstTerrain = true;
-      }
-
-      // USGS MRLC NLCD 2021 Land Cover WMS overlay (hidden until checked)
-      const nlcdLayer = new Cesium.ImageryLayer(
-        new Cesium.WebMapServiceImageryProvider({
-          url: "https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms",
-          layers: "NLCD_2021_Land_Cover_L48",
-          parameters: {
-            transparent: true,
-            format: "image/png"
-          }
-        })
-      );
-      nlcdLayer.alpha = 0.55;
-      nlcdLayer.show = false;
-      viewer.imageryLayers.add(nlcdLayer);
-
-      // Optional Cesium OSM 3D Buildings (requires Ion token)
-      let osmBuildings = null;
-      const bldgChk = document.getElementById("bldgChk");
-      const bldgLabel = document.getElementById("bldgLabel");
-      const bldgText = document.getElementById("bldgText");
-      if (!cfg.ionToken) {
-        bldgChk.disabled = true;
-        bldgLabel.classList.add("disabled");
-        bldgText.textContent = "3D Buildings (needs Ion token)";
-      }
-
-      bldgChk.addEventListener("change", async () => {
-        if (!cfg.ionToken) return;
-        if (bldgChk.checked) {
-          if (!osmBuildings) {
-            osmBuildings = await Cesium.createOsmBuildingsAsync();
-            viewer.scene.primitives.add(osmBuildings);
-          }
-          osmBuildings.show = true;
-        } else if (osmBuildings) {
-          osmBuildings.show = false;
-        }
-      });
-
-      const nlcdChk = document.getElementById("nlcdChk");
-      const nlcdAlphaRow = document.getElementById("nlcdAlphaRow");
-      const nlcdAlpha = document.getElementById("nlcdAlpha");
-      nlcdChk.addEventListener("change", () => {
-        nlcdLayer.show = nlcdChk.checked;
-        nlcdAlphaRow.style.display = nlcdChk.checked ? "flex" : "none";
-      });
-      nlcdAlpha.addEventListener("input", () => {
-        nlcdLayer.alpha = parseFloat(nlcdAlpha.value);
-      });
+      // Official USGS NLCD 2021 RGB palette & default clutter heights (in feet)
+      const NLCD_CLASSES = [
+        { code: 11, name: "Open Water",       rgb: [70, 107, 159],  type: "none",     defFt: 0,  editable: false },
+        { code: 12, name: "Ice / Snow",       rgb: [209, 222, 248], type: "none",     defFt: 0,  editable: false },
+        { code: 21, name: "Dev. Open Space",  rgb: [222, 197, 197], type: "building", defFt: 15, editable: true },
+        { code: 22, name: "Dev. Low Int.",    rgb: [217, 146, 130], type: "building", defFt: 25, editable: true },
+        { code: 23, name: "Dev. Med Int.",    rgb: [235, 0, 0],     type: "building", defFt: 35, editable: true },
+        { code: 24, name: "Dev. High Int.",   rgb: [171, 0, 0],     type: "building", defFt: 60, editable: true },
+        { code: 31, name: "Barren Land",      rgb: [179, 172, 159], type: "none",     defFt: 0,  editable: false },
+        { code: 41, name: "Deciduous Forest", rgb: [104, 171, 95],  type: "tree",     defFt: 60, editable: true },
+        { code: 42, name: "Evergreen Forest", rgb: [28, 95, 44],    type: "tree",     defFt: 65, editable: true },
+        { code: 43, name: "Mixed Forest",     rgb: [181, 197, 143], type: "tree",     defFt: 60, editable: true },
+        { code: 52, name: "Shrub / Scrub",    rgb: [204, 184, 121], type: "tree",     defFt: 10, editable: true },
+        { code: 71, name: "Grassland",        rgb: [223, 223, 194], type: "none",     defFt: 0,  editable: false },
+        { code: 81, name: "Pasture / Hay",    rgb: [220, 217, 57],  type: "none",     defFt: 0,  editable: false },
+        { code: 82, name: "Cultivated Crops", rgb: [171, 108, 40],  type: "tree",     defFt: 6,  editable: true },
+        { code: 90, name: "Woody Wetlands",   rgb: [184, 217, 235], type: "tree",     defFt: 45, editable: true },
+        { code: 95, name: "Herb. Wetlands",   rgb: [108, 159, 184], type: "none",     defFt: 0,  editable: false }
+      ];
 
       const toRad = d => d * Math.PI / 180;
       const toDeg = r => r * 180 / Math.PI;
@@ -316,6 +398,17 @@ print <<'HTML';
           Math.cos(ad) - Math.sin(p1) * Math.sin(p2)
         );
         return [toDeg(p2), toDeg(l2)];
+      }
+
+      function matchNlcdClass(r, g, b, a) {
+        if (a < 128) return null;
+        let best = null, bestDist = 2500;
+        for (const cls of NLCD_CLASSES) {
+          const dr = r - cls.rgb[0], dg = g - cls.rgb[1], db = b - cls.rgb[2];
+          const d2 = dr * dr + dg * dg + db * db;
+          if (d2 < bestDist) { bestDist = d2; best = cls; }
+        }
+        return best;
       }
 
       function escXml(s) {
@@ -466,19 +559,222 @@ ${fRight.join("\n")}
 </kml>`;
       }
 
+      // 1. Fetch & parse the KML BEFORE initializing Cesium
+      let state;
+      try {
+        const resp = await fetch(cfg.rawUrl);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const xmlText = await resp.text();
+        state = parseInitialKml(xmlText);
+        state.totalDistM = haversineDistM(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon);
+      } catch (err) {
+        console.error("Failed to load KML:", err);
+        alert("Failed to load KML: " + err);
+        return;
+      }
+
+      const minLat = Math.min(state.tx.lat, state.rx.lat);
+      const maxLat = Math.max(state.tx.lat, state.rx.lat);
+      const minLon = Math.min(state.tx.lon, state.rx.lon);
+      const maxLon = Math.max(state.tx.lon, state.rx.lon);
+      const padLat = Math.max(0.03, (maxLat - minLat) * 0.6);
+      const padLon = Math.max(0.04, (maxLon - minLon) * 0.6);
+      const pathRect = Cesium.Rectangle.fromDegrees(
+        Math.max(-180, minLon - padLon),
+        Math.max(-90,  minLat - padLat),
+        Math.min(180,  maxLon + padLon),
+        Math.min(90,   maxLat + padLat)
+      );
+
+      // 2. Initialize Cesium with real 3D terrain + satellite imagery
+      const viewerOptions = {
+        animation: false,
+        timeline: false,
+        contextOptions: { webgl: { preserveDrawingBuffer: true } }
+      };
+      if (cfg.ionToken) {
+        Cesium.Ion.defaultAccessToken = cfg.ionToken;
+      } else {
+        viewerOptions.baseLayerPicker = false;
+        viewerOptions.geocoder = false;
+        viewerOptions.baseLayer = Cesium.ImageryLayer.fromProviderAsync(
+          Cesium.ArcGisMapServerImageryProvider.fromUrl(
+            "https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer"
+          )
+        );
+      }
+
+      const viewer = new Cesium.Viewer("cesiumContainer", viewerOptions);
+
+      let hasTerrain = false;
+      try {
+        if (cfg.ionToken) {
+          viewer.scene.terrainProvider = await Cesium.CesiumTerrainProvider.fromIonAssetId(1);
+        } else {
+          viewer.scene.terrainProvider = await Cesium.ArcGISTiledElevationTerrainProvider.fromUrl(
+            "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer"
+          );
+        }
+        hasTerrain = true;
+      } catch (err) {
+        console.warn("3D Terrain unavailable, falling back to flat globe:", err);
+      }
+
+      viewer.scene.globe.cartographicLimitRectangle = pathRect;
+      viewer.scene.globe.showSkirts = false;
+      viewer.scene.globe.maximumScreenSpaceError = 2.5;
+      viewer.scene.globe.enableLighting = false;
+      if (hasTerrain) {
+        viewer.scene.globe.depthTestAgainstTerrain = true;
+      }
+      viewer.camera.setView({ destination: pathRect });
+
+      // Snap TX/RX bases to Cesium's exact 3D terrain surface
+      if (hasTerrain) {
+        try {
+          const pts = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, [
+            Cesium.Cartographic.fromDegrees(state.tx.lon, state.tx.lat),
+            Cesium.Cartographic.fromDegrees(state.rx.lon, state.rx.lat)
+          ]);
+          if (Number.isFinite(pts[0].height)) state.txGroundM = pts[0].height;
+          if (Number.isFinite(pts[1].height)) state.rxGroundM = pts[1].height;
+        } catch (e) {
+          console.warn("TX/RX terrain snap failed:", e);
+        }
+      }
+
+      document.getElementById("clipGlobeChk").addEventListener("change", (e) => {
+        viewer.scene.globe.cartographicLimitRectangle = e.target.checked
+          ? pathRect
+          : Cesium.Rectangle.MAX_VALUE;
+      });
+
+      // 2D NLCD Map Overlay (restricted to pathRect)
+      const nlcdLayer = new Cesium.ImageryLayer(
+        new Cesium.WebMapServiceImageryProvider({
+          url: "https://www.mrlc.gov/geoserver/mrlc_display/NLCD_2021_Land_Cover_L48/wms",
+          layers: "NLCD_2021_Land_Cover_L48",
+          rectangle: pathRect,
+          parameters: { transparent: true, format: "image/png" }
+        })
+      );
+      nlcdLayer.alpha = 0.55;
+      nlcdLayer.show = false;
+      viewer.imageryLayers.add(nlcdLayer);
+
+      // Optional Cesium OSM Buildings (requires Ion token)
+      let osmBuildings = null;
+      const bldgChk = document.getElementById("bldgChk");
+      const bldgLabel = document.getElementById("bldgLabel");
+      const bldgText = document.getElementById("bldgText");
+      if (!cfg.ionToken) {
+        bldgChk.disabled = true;
+        bldgLabel.classList.add("disabled");
+        bldgText.textContent = "3D Buildings (needs Ion token)";
+      }
+      bldgChk.addEventListener("change", async () => {
+        if (!cfg.ionToken) return;
+        if (bldgChk.checked) {
+          if (!osmBuildings) {
+            osmBuildings = await Cesium.createOsmBuildingsAsync();
+            viewer.scene.primitives.add(osmBuildings);
+          }
+          osmBuildings.show = true;
+        } else if (osmBuildings) {
+          osmBuildings.show = false;
+        }
+      });
+
+      const nlcdChk = document.getElementById("nlcdChk");
+      const nlcdAlphaRow = document.getElementById("nlcdAlphaRow");
+      const nlcdAlpha = document.getElementById("nlcdAlpha");
+      nlcdChk.addEventListener("change", () => {
+        nlcdLayer.show = nlcdChk.checked;
+        nlcdAlphaRow.style.display = nlcdChk.checked ? "flex" : "none";
+      });
+      nlcdAlpha.addEventListener("input", () => {
+        nlcdLayer.alpha = parseFloat(nlcdAlpha.value);
+      });
+
+      // Clutter height UI setup
+      const clutterInputsEl = document.getElementById("clutterInputs");
+      const clutterHeightInputs = new Map();
+      for (const cls of NLCD_CLASSES) {
+        if (!cls.editable) continue;
+        const row = document.createElement("div");
+        row.className = "clutter-item";
+        const lbl = document.createElement("label");
+        const sw = document.createElement("span");
+        sw.className = "swatch";
+        sw.style.background = `rgb(${cls.rgb.join(",")})`;
+        lbl.appendChild(sw);
+        lbl.appendChild(document.createTextNode(`${cls.code} ${cls.name}`));
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.step = "1";
+        inp.min = "0";
+        inp.value = cls.defFt.toFixed(0);
+        row.appendChild(lbl);
+        row.appendChild(inp);
+        clutterInputsEl.appendChild(row);
+        clutterHeightInputs.set(cls.code, inp);
+      }
+
+      const clutterToggle = document.getElementById("clutterToggle");
+      const clutterMenu = document.getElementById("clutterMenu");
+      clutterToggle.addEventListener("click", () => {
+        const open = clutterMenu.style.display === "block";
+        clutterMenu.style.display = open ? "none" : "block";
+        clutterToggle.textContent = open ? "Edit Clutter Heights ▸" : "Edit Clutter Heights ▾";
+      });
+
       const unitsSel = document.getElementById("unitsSel");
       const txAglInput = document.getElementById("txAglInput");
       const rxAglInput = document.getElementById("rxAglInput");
       const freqInput = document.getElementById("freqInput");
       const fzInput = document.getElementById("fzInput");
+
+	  for (let pct = 10; pct <= 600; pct += 10) {
+        const option = document.createElement("option");
+        option.value = pct;
+        option.textContent = `${pct}%`;
+        fzInput.appendChild(option);
+      }
+
       const txGroundNote = document.getElementById("txGroundNote");
       const rxGroundNote = document.getElementById("rxGroundNote");
       const pathDistEl = document.getElementById("pathDist");
+      const clutter3dChk = document.getElementById("clutter3dChk");
+      const clutterStatus = document.getElementById("clutterStatus");
+
+      const profileBox = document.getElementById("profileBox");
+      const profileWrap = document.getElementById("profileWrap");
+      const profileCanvas = document.getElementById("profileCanvas");
+      const profileClearance = document.getElementById("profileClearance");
+      const profileTip = document.getElementById("profileTip");
+      const profileHideBtn = document.getElementById("profileHideBtn");
 
       let currentUnit = "feet";
-      let state = null;
       let currentDs = null;
       let lastKmlString = "";
+      let clutterSamples = null;
+      let profileSamples = []; // [{f, d1, lat, lon, groundM, nlcdCls}]
+      let hoverIdx = -1;
+
+      const clutterDs = new Cesium.CustomDataSource("NLCD Clutter");
+      await viewer.dataSources.add(clutterDs);
+
+      // Hover marker synced between 2D profile & 3D globe
+      const hoverEntity = viewer.entities.add({
+        show: false,
+        point: {
+          pixelSize: 11,
+          color: Cesium.Color.CYAN,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY
+        }
+      });
 
       function updateGroundNotes() {
         const suffix = currentUnit === "feet" ? "ft" : "m";
@@ -487,12 +783,443 @@ ${fRight.join("\n")}
         rxGroundNote.textContent = `${state.rx.name} Ground: ${(state.rxGroundM * factor).toFixed(1)} ${suffix} AMSL`;
       }
 
-      async function renderScene(zoomAfter) {
+      async function sampleProfileTerrain() {
+        const pts = [];
+        for (let i = 0; i <= PROF_STEPS; i++) {
+          const f = i / PROF_STEPS;
+          const [lat, lon] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, f);
+          const groundM = state.txGroundM + (state.rxGroundM - state.txGroundM) * f;
+          pts.push({ f, d1: f * state.totalDistM, lat, lon, groundM, nlcdCls: null });
+        }
+        if (hasTerrain) {
+          try {
+            const cartos = pts.map(p => Cesium.Cartographic.fromDegrees(p.lon, p.lat));
+            const updated = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, cartos);
+            for (let i = 0; i < pts.length; i++) {
+              if (Number.isFinite(updated[i].height)) pts[i].groundM = updated[i].height;
+            }
+          } catch (e) {
+            console.warn("2D profile terrain sampling fallback:", e);
+          }
+        }
+        pts[0].groundM = state.txGroundM;
+        pts[PROF_STEPS].groundM = state.rxGroundM;
+        profileSamples = pts;
+      }
+
+      function getCurrentRfParamsM() {
         const factor = currentUnit === "feet" ? FT_TO_M : 1;
-        const txAglM = Math.max(0, (parseFloat(txAglInput.value) || 0) * factor);
-        const rxAglM = Math.max(0, (parseFloat(rxAglInput.value) || 0) * factor);
-        const freqMhz = Math.max(1, parseFloat(freqInput.value) || 915);
-        const fzPct = Math.max(1, parseFloat(fzInput.value) || 100);
+        return {
+          txAglM: Math.max(0, (parseFloat(txAglInput.value) || 0) * factor),
+          rxAglM: Math.max(0, (parseFloat(rxAglInput.value) || 0) * factor),
+          freqMhz: Math.max(1, parseFloat(freqInput.value) || 915),
+          fzPct: Math.max(1, parseFloat(fzInput.value) || 100)
+        };
+      }
+
+      function drawProfile2D() {
+        if (!profileSamples.length || profileBox.classList.contains("collapsed")) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = profileWrap.clientWidth;
+        const cssH = profileWrap.clientHeight;
+        if (cssW <= 0 || cssH <= 0) return;
+
+        if (profileCanvas.width !== Math.round(cssW * dpr) || profileCanvas.height !== Math.round(cssH * dpr)) {
+          profileCanvas.width = Math.round(cssW * dpr);
+          profileCanvas.height = Math.round(cssH * dpr);
+        }
+
+        const ctx = profileCanvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+
+        const { txAglM, rxAglM, freqMhz, fzPct } = getCurrentRfParamsM();
+        const txTopM = state.txGroundM + txAglM;
+        const rxTopM = state.rxGroundM + rxAglM;
+        const totalDist = state.totalDistM || 1;
+        const wavelength = C_MPS / (freqMhz * 1e6);
+        const rEff = R_EARTH * K_FACTOR;
+        const clearance = fzPct / 100.0;
+
+        const unitFactor = currentUnit === "feet" ? (1 / FT_TO_M) : 1;
+        const unitLbl = currentUnit === "feet" ? "ft" : "m";
+        const distFactor = currentUnit === "feet" ? M_TO_MI : (1 / 1000);
+        const distLbl = currentUnit === "feet" ? "mi" : "km";
+
+        const useClutter = clutter3dChk.checked;
+
+        // Compute curved-earth-adjusted terrain, clutter, LOS, and Fresnel bounds
+        const data = [];
+        let minY = Infinity, maxY = -Infinity;
+        let worstClearM = Infinity, worstIdx = 0;
+
+        for (let i = 0; i < profileSamples.length; i++) {
+          const p = profileSamples[i];
+          const d1 = p.d1, d2 = totalDist - d1;
+          const bulge = (d1 * d2) / (2.0 * rEff);
+          const terrM = p.groundM + bulge;
+
+          let clutterHM = 0;
+          if (useClutter && p.nlcdCls && p.nlcdCls.type !== "none") {
+            const inp = clutterHeightInputs.get(p.nlcdCls.code);
+            const rawV = inp ? parseFloat(inp.value) : 0;
+            if (rawV > 0) clutterHM = rawV * (currentUnit === "feet" ? FT_TO_M : 1);
+          }
+
+          const topObsM = terrM + clutterHM;
+          const losM = txTopM + (rxTopM - txTopM) * p.f;
+          const rfM = clearance * Math.sqrt((wavelength * d1 * d2) / totalDist);
+          const fTopM = losM + rfM;
+          const fBotM = losM - rfM;
+
+          const clrM = fBotM - topObsM;
+          if (i > 0 && i < profileSamples.length - 1 && clrM < worstClearM) {
+            worstClearM = clrM;
+            worstIdx = i;
+          }
+
+          minY = Math.min(minY, terrM, fBotM);
+          maxY = Math.max(maxY, topObsM, fTopM, txTopM, rxTopM);
+          data.push({ p, terrM, clutterHM, topObsM, losM, fTopM, fBotM, clrM });
+        }
+
+        const spanY = Math.max(5, maxY - minY);
+        minY -= spanY * 0.08;
+        maxY += spanY * 0.12;
+
+        const padL = 52, padR = 16, padT = 10, padB = 22;
+        const plotW = Math.max(10, cssW - padL - padR);
+        const plotH = Math.max(10, cssH - padT - padB);
+
+        const xOf = f => padL + f * plotW;
+        const yOf = m => padT + (1 - (m - minY) / (maxY - minY)) * plotH;
+
+        // Gridlines & Y labels
+        ctx.strokeStyle = "rgba(255,255,255,0.09)";
+        ctx.fillStyle = "#9aa0a6";
+        ctx.font = "10px sans-serif";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        const yTicks = 4;
+        for (let t = 0; t <= yTicks; t++) {
+          const valM = minY + (maxY - minY) * (t / yTicks);
+          const y = yOf(valM);
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + plotW, y);
+          ctx.stroke();
+          ctx.fillText(`${Math.round(valM * unitFactor)} ${unitLbl}`, padL - 5, y);
+        }
+
+        // X axis labels
+        ctx.textAlign = "center";
+        ctx.textBaseline = "top";
+        const xTicks = 4;
+        for (let t = 0; t <= xTicks; t++) {
+          const f = t / xTicks;
+          const x = xOf(f);
+          ctx.beginPath();
+          ctx.moveTo(x, padT);
+          ctx.lineTo(x, padT + plotH);
+          ctx.stroke();
+          ctx.fillText(`${(f * totalDist * distFactor).toFixed(2)} ${distLbl}`, x, padT + plotH + 4);
+        }
+
+        // Terrain fill
+        ctx.beginPath();
+        ctx.moveTo(xOf(0), padT + plotH);
+        for (const d of data) ctx.lineTo(xOf(d.p.f), yOf(d.terrM));
+        ctx.lineTo(xOf(1), padT + plotH);
+        ctx.closePath();
+        ctx.fillStyle = "#5c4d3c";
+        ctx.fill();
+
+        // Clutter bars on top of terrain (when enabled)
+        if (useClutter) {
+          const stepW = plotW / PROF_STEPS + 0.8;
+          for (const d of data) {
+            if (d.clutterHM <= 0 || !d.p.nlcdCls) continue;
+            const x = xOf(d.p.f) - stepW / 2;
+            const yTop = yOf(d.topObsM);
+            const yBot = yOf(d.terrM);
+            const [r, g, b] = d.p.nlcdCls.rgb;
+            ctx.fillStyle = `rgba(${r},${g},${b},0.85)`;
+            ctx.fillRect(x, yTop, stepW, Math.max(1, yBot - yTop));
+          }
+        }
+
+        // Terrain surface stroke
+        ctx.beginPath();
+        data.forEach((d, idx) => {
+          const x = xOf(d.p.f), y = yOf(d.terrM);
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = "#b89f7d";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // Fresnel envelope fill
+        ctx.beginPath();
+        data.forEach((d, idx) => {
+          const x = xOf(d.p.f), y = yOf(d.fTopM);
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        for (let i = data.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOf(data[i].p.f), yOf(data[i].fBotM));
+        }
+        ctx.closePath();
+        ctx.fillStyle = worstClearM >= 0 ? "rgba(66, 133, 244, 0.22)" : "rgba(234, 67, 53, 0.24)";
+        ctx.fill();
+
+        // Fresnel top & bottom lines
+        for (const key of ["fTopM", "fBotM"]) {
+          ctx.beginPath();
+          data.forEach((d, idx) => {
+            const x = xOf(d.p.f), y = yOf(d[key]);
+            if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          ctx.strokeStyle = "#4285f4";
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+
+        // LOS straight ray
+        ctx.beginPath();
+        ctx.moveTo(xOf(0), yOf(txTopM));
+        ctx.lineTo(xOf(1), yOf(rxTopM));
+        ctx.strokeStyle = "#ff5252";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        // TX & RX Towers
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(xOf(0), yOf(state.txGroundM));
+        ctx.lineTo(xOf(0), yOf(txTopM));
+        ctx.moveTo(xOf(1), yOf(state.rxGroundM));
+        ctx.lineTo(xOf(1), yOf(rxTopM));
+        ctx.stroke();
+
+        // Hover crosshair
+        if (hoverIdx >= 0 && hoverIdx < data.length) {
+          const hd = data[hoverIdx];
+          const hx = xOf(hd.p.f);
+          ctx.strokeStyle = "rgba(0, 255, 255, 0.75)";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(hx, padT);
+          ctx.lineTo(hx, padT + plotH);
+          ctx.stroke();
+        }
+
+        // Update clearance badge
+        const wClrDisp = (worstClearM * unitFactor).toFixed(1);
+        const wDistDisp = (data[worstIdx].p.d1 * distFactor).toFixed(2);
+        if (worstClearM >= 0) {
+          profileClearance.className = "clear";
+          profileClearance.textContent = `Clear (min +${wClrDisp} ${unitLbl} @ ${wDistDisp} ${distLbl})`;
+        } else {
+          profileClearance.className = "blocked";
+          profileClearance.textContent = `Obstructed (${wClrDisp} ${unitLbl} @ ${wDistDisp} ${distLbl})`;
+        }
+
+        profileCanvas._plotMeta = { padL, plotW, data, unitFactor, unitLbl, distFactor, distLbl };
+      }
+
+      profileCanvas.addEventListener("mousemove", (e) => {
+        const meta = profileCanvas._plotMeta;
+        if (!meta) return;
+        const rect = profileCanvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const f = Math.max(0, Math.min(1, (x - meta.padL) / meta.plotW));
+        const idx = Math.round(f * (meta.data.length - 1));
+        hoverIdx = idx;
+        const d = meta.data[idx];
+
+        const distStr = `${(d.p.d1 * meta.distFactor).toFixed(2)} ${meta.distLbl}`;
+        const terrStr = `${(d.terrM * meta.unitFactor).toFixed(1)} ${meta.unitLbl}`;
+        const fBotStr = `${(d.fBotM * meta.unitFactor).toFixed(1)} ${meta.unitLbl}`;
+        const clrSign = d.clrM >= 0 ? "+" : "";
+        const clrStr = `${clrSign}${(d.clrM * meta.unitFactor).toFixed(1)} ${meta.unitLbl}`;
+        const clutStr = d.clutterHM > 0 ? ` | Clutter: +${(d.clutterHM * meta.unitFactor).toFixed(0)} ${meta.unitLbl}` : "";
+
+        profileTip.style.display = "block";
+        profileTip.textContent = `Dist: ${distStr} | Ground(k): ${terrStr}${clutStr} | F1 Bot: ${fBotStr} | Clr: ${clrStr}`;
+
+        hoverEntity.position = Cesium.Cartesian3.fromDegrees(d.p.lon, d.p.lat, d.p.groundM + d.clutterHM);
+        hoverEntity.show = true;
+        drawProfile2D();
+      });
+
+      profileCanvas.addEventListener("mouseleave", () => {
+        hoverIdx = -1;
+        hoverEntity.show = false;
+        profileTip.style.display = "none";
+        drawProfile2D();
+      });
+
+      profileHideBtn.addEventListener("click", () => {
+        const collapsed = profileBox.classList.toggle("collapsed");
+        profileHideBtn.textContent = collapsed ? "Show 2D Profile ▴" : "Hide ▾";
+        if (!collapsed) drawProfile2D();
+      });
+
+      window.addEventListener("resize", drawProfile2D);
+
+      async function sampleClutterCorridor() {
+        clutterStatus.textContent = "Sampling NLCD 2021 clutter...";
+        const pad = 0.004;
+        const cMinLon = Math.min(state.tx.lon, state.rx.lon) - pad;
+        const cMaxLon = Math.max(state.tx.lon, state.rx.lon) + pad;
+        const cMinLat = Math.min(state.tx.lat, state.rx.lat) - pad;
+        const cMaxLat = Math.max(state.tx.lat, state.rx.lat) + pad;
+
+        const pngUrl = `/cgi-bin/view3d.cgi?nlcd_corridor=1&bbox=${cMinLon},${cMinLat},${cMaxLon},${cMaxLat}`;
+        const img = await new Promise((resolve, reject) => {
+          const im = new Image();
+          im.onload = () => resolve(im);
+          im.onerror = () => reject(new Error("Could not load NLCD PNG"));
+          im.src = pngUrl;
+        });
+
+        const W = img.width, H = img.height;
+        const cnv = document.createElement("canvas");
+        cnv.width = W; cnv.height = H;
+        const ctx = cnv.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const pixels = ctx.getImageData(0, 0, W, H).data;
+
+        function readNlcdAt(lat, lon) {
+          const px = Math.max(0, Math.min(W - 1, Math.floor(((lon - cMinLon) / (cMaxLon - cMinLon)) * W)));
+          const py = Math.max(0, Math.min(H - 1, Math.floor(((cMaxLat - lat) / (cMaxLat - cMinLat)) * H)));
+          const idx = (py * W + px) * 4;
+          return matchNlcdClass(pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
+        }
+
+        // Tag centerline NLCD class for the 2D profile chart
+        for (const pt of profileSamples) {
+          pt.nlcdCls = readNlcdAt(pt.lat, pt.lon);
+        }
+
+        const rawPts = [];
+        const N_ALONG = 70;
+        const LATERAL = [-90, -35, 0, 35, 90];
+
+        for (let i = 1; i < N_ALONG; i++) {
+          const f = i / N_ALONG;
+          const [lat0, lon0] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, f);
+          const [latN, lonN] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, (i + 0.5) / N_ALONG);
+          const brg = initialBearingRad(lat0, lon0, latN, lonN);
+
+          for (let j = 0; j < LATERAL.length; j++) {
+            const seed = Math.sin(i * 12.9898 + j * 78.233) * 43758.5453;
+            const rand1 = seed - Math.floor(seed);
+            const rand2 = (seed * 1.37) - Math.floor(seed * 1.37);
+            const offM = LATERAL[j] + (rand1 - 0.5) * 18;
+            const [lat, lon] = offsetPoint(lat0, lon0, brg + Math.PI / 2, offM);
+
+            const cls = readNlcdAt(lat, lon);
+            if (!cls || cls.type === "none") continue;
+
+            const interpGround = state.txGroundM + (state.rxGroundM - state.txGroundM) * f;
+            rawPts.push({ lat, lon, groundM: interpGround, cls, scaleVar: 0.85 + rand2 * 0.3 });
+          }
+        }
+
+        if (hasTerrain && rawPts.length > 0) {
+          clutterStatus.textContent = `Sampling 3D terrain for ${rawPts.length} clutter objects...`;
+          const cartos = rawPts.map(p => Cesium.Cartographic.fromDegrees(p.lon, p.lat));
+          try {
+            const updated = await Cesium.sampleTerrainMostDetailed(viewer.terrainProvider, cartos);
+            for (let k = 0; k < rawPts.length; k++) {
+              if (Number.isFinite(updated[k].height)) {
+                rawPts[k].groundM = updated[k].height;
+              }
+            }
+          } catch (e) {
+            console.warn("Terrain sampling fallback:", e);
+          }
+        }
+
+        clutterSamples = rawPts;
+      }
+
+      function redrawClutter() {
+        clutterDs.entities.removeAll();
+        if (!clutter3dChk.checked || !clutterSamples) {
+          clutterStatus.textContent = "";
+          drawProfile2D();
+          return;
+        }
+
+        const factor = currentUnit === "feet" ? FT_TO_M : 1;
+        const unitLbl = currentUnit === "feet" ? "ft" : "m";
+        let count = 0;
+
+        for (const pt of clutterSamples) {
+          const inp = clutterHeightInputs.get(pt.cls.code);
+          const rawVal = inp ? parseFloat(inp.value) : 0;
+          if (!rawVal || rawVal <= 0) continue;
+
+          const baseH = rawVal * factor;
+          const hM = pt.cls.type === "tree" ? baseH * pt.scaleVar : baseH;
+          const [r, g, b] = pt.cls.rgb;
+          const color = Cesium.Color.fromBytes(r, g, b, 230);
+          const pos = Cesium.Cartesian3.fromDegrees(pt.lon, pt.lat, pt.groundM + hM / 2);
+          const desc = `<b>${pt.cls.name}</b> (NLCD ${pt.cls.code})<br/>Height: ${(hM / factor).toFixed(1)} ${unitLbl}`;
+
+          if (pt.cls.type === "tree") {
+            const radius = Math.max(4, Math.min(14, hM * 0.35));
+            clutterDs.entities.add({
+              name: pt.cls.name,
+              description: desc,
+              position: pos,
+              cylinder: { length: hM, topRadius: 0.0, bottomRadius: radius, material: color }
+            });
+          } else {
+            const width = pt.cls.code === 24 ? 24 : (pt.cls.code === 23 ? 18 : 14);
+            clutterDs.entities.add({
+              name: pt.cls.name,
+              description: desc,
+              position: pos,
+              box: {
+                dimensions: new Cesium.Cartesian3(width, width, hM),
+                material: color,
+                outline: true,
+                outlineColor: Cesium.Color.BLACK.withAlpha(0.35)
+              }
+            });
+          }
+          count++;
+        }
+        clutterStatus.textContent = `Showing ${count} 3D clutter objects`;
+        drawProfile2D();
+      }
+
+      clutter3dChk.addEventListener("change", async () => {
+        if (clutter3dChk.checked) {
+          try {
+            if (!clutterSamples) await sampleClutterCorridor();
+            redrawClutter();
+          } catch (err) {
+            clutter3dChk.checked = false;
+            clutterStatus.textContent = "Failed to load NLCD clutter.";
+            console.error(err);
+            alert("Could not sample NLCD clutter: " + err.message);
+          }
+        } else {
+          redrawClutter();
+        }
+      });
+
+      document.getElementById("applyClutterBtn").addEventListener("click", () => {
+        if (clutter3dChk.checked) redrawClutter();
+      });
+
+      async function renderScene(zoomAfter) {
+        const { txAglM, rxAglM, freqMhz, fzPct } = getCurrentRfParamsM();
 
         lastKmlString = buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct);
         const kmlDoc = new DOMParser().parseFromString(lastKmlString, "text/xml");
@@ -504,28 +1231,30 @@ ${fRight.join("\n")}
 
         if (currentDs) viewer.dataSources.remove(currentDs, true);
         currentDs = await viewer.dataSources.add(newDs);
-        if (zoomAfter) await viewer.zoomTo(currentDs);
+        if (zoomAfter) await viewer.flyTo(currentDs, { duration: 0 });
+        drawProfile2D();
       }
 
       unitsSel.addEventListener("change", () => {
         const newUnit = unitsSel.value;
         if (newUnit === currentUnit) return;
-        const txVal = parseFloat(txAglInput.value) || 0;
-        const rxVal = parseFloat(rxAglInput.value) || 0;
-        if (newUnit === "feet") {
-          txAglInput.value = (txVal / FT_TO_M).toFixed(1);
-          rxAglInput.value = (rxVal / FT_TO_M).toFixed(1);
-        } else {
-          txAglInput.value = (txVal * FT_TO_M).toFixed(1);
-          rxAglInput.value = (rxVal * FT_TO_M).toFixed(1);
+        const conv = newUnit === "feet" ? (1 / FT_TO_M) : FT_TO_M;
+
+        txAglInput.value = ((parseFloat(txAglInput.value) || 0) * conv).toFixed(1);
+        rxAglInput.value = ((parseFloat(rxAglInput.value) || 0) * conv).toFixed(1);
+        for (const inp of clutterHeightInputs.values()) {
+          inp.value = ((parseFloat(inp.value) || 0) * conv).toFixed(1);
         }
+
         currentUnit = newUnit;
         updateGroundNotes();
+        if (clutter3dChk.checked) redrawClutter();
+        else drawProfile2D();
       });
 
       document.getElementById("applyBtn").addEventListener("click", () => renderScene(false));
       document.getElementById("zoomBtn").addEventListener("click", () => {
-        if (currentDs) viewer.zoomTo(currentDs);
+        if (currentDs) viewer.flyTo(currentDs, { duration: 0.5 });
       });
       document.getElementById("dlBtn").addEventListener("click", () => {
         if (!lastKmlString) return;
@@ -542,11 +1271,48 @@ ${fRight.join("\n")}
       document.getElementById("shotBtn").addEventListener("click", () => {
         try {
           viewer.render();
-          viewer.scene.canvas.toBlob(blob => {
-            if (!blob) {
-              alert("Could not capture screenshot.");
-              return;
-            }
+          const glCanvas = viewer.scene.canvas;
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = glCanvas.width;
+          outCanvas.height = glCanvas.height;
+          const octx = outCanvas.getContext("2d");
+          octx.drawImage(glCanvas, 0, 0);
+
+          // Composite the 2D profile overlay onto the saved JPEG if visible
+          if (!profileBox.classList.contains("collapsed")) {
+            const glRect = glCanvas.getBoundingClientRect();
+            const bxRect = profileBox.getBoundingClientRect();
+            const cvRect = profileCanvas.getBoundingClientRect();
+            const sx = glCanvas.width / glRect.width;
+            const sy = glCanvas.height / glRect.height;
+
+            const bxX = (bxRect.left - glRect.left) * sx;
+            const bxY = (bxRect.top - glRect.top) * sy;
+            const bxW = bxRect.width * sx;
+            const bxH = bxRect.height * sy;
+
+            octx.fillStyle = "rgba(20, 22, 27, 0.92)";
+            octx.fillRect(bxX, bxY, bxW, bxH);
+            octx.strokeStyle = "#3c4043";
+            octx.lineWidth = Math.max(1, sx);
+            octx.strokeRect(bxX, bxY, bxW, bxH);
+
+            octx.fillStyle = "#e8eaed";
+            octx.font = `bold ${Math.round(12 * sy)}px sans-serif`;
+            octx.fillText("2D Elevation & Fresnel Profile (k=4/3) — " + profileClearance.textContent,
+              bxX + 10 * sx, bxY + 17 * sy);
+
+            octx.drawImage(
+              profileCanvas,
+              (cvRect.left - glRect.left) * sx,
+              (cvRect.top - glRect.top) * sy,
+              cvRect.width * sx,
+              cvRect.height * sy
+            );
+          }
+
+          outCanvas.toBlob(blob => {
+            if (!blob) { alert("Could not capture screenshot."); return; }
             const url = URL.createObjectURL(blob);
             const a = document.createElement("a");
             a.href = url;
@@ -558,38 +1324,30 @@ ${fRight.join("\n")}
           }, "image/jpeg", 0.92);
         } catch (err) {
           console.error("Screenshot failed:", err);
-          alert("Screenshot blocked by CORS on an external map layer (if NLCD Clutter is enabled, try unchecking it before saving).");
+          alert("Screenshot blocked by CORS on an external map layer (if NLCD 2021 Map Overlay is enabled, uncheck it before saving).");
         }
       });
+
       for (const inp of [txAglInput, rxAglInput, freqInput, fzInput]) {
         inp.addEventListener("keydown", e => {
           if (e.key === "Enter") renderScene(false);
         });
       }
 
-      try {
-        const resp = await fetch(cfg.rawUrl);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const xmlText = await resp.text();
-        state = parseInitialKml(xmlText);
-        state.totalDistM = haversineDistM(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon);
+      // 3. Populate UI, sample 2D terrain profile, & render scene
+      const distMi = (state.totalDistM * M_TO_MI).toFixed(2);
+      const distKm = (state.totalDistM / 1000).toFixed(2);
+      pathDistEl.textContent = `Path: ${distMi} mi (${distKm} km)`;
 
-        const distMi = (state.totalDistM * M_TO_MI).toFixed(2);
-        const distKm = (state.totalDistM / 1000).toFixed(2);
-        pathDistEl.textContent = `Path: ${distMi} mi (${distKm} km)`;
+      txAglInput.value = (state.txAglM / FT_TO_M).toFixed(1);
+      rxAglInput.value = (state.rxAglM / FT_TO_M).toFixed(1);
+      freqInput.value = state.freqMhz;
+	  //fzInput.value = state.fzPct >= 10 && state.fzPct <= 600 && state.fzPct % 10 === 0 ? state.fzPct : 60;
+	  fzInput.value = 60;
+      updateGroundNotes();
 
-        // Populate inputs in feet by default
-        txAglInput.value = (state.txAglM / FT_TO_M).toFixed(1);
-        rxAglInput.value = (state.rxAglM / FT_TO_M).toFixed(1);
-        freqInput.value = state.freqMhz;
-        fzInput.value = state.fzPct;
-        updateGroundNotes();
-
-        await renderScene(true);
-      } catch (err) {
-        console.error("Failed to load KML:", err);
-        alert("Failed to load KML: " + err);
-      }
+      await sampleProfileTerrain();
+      await renderScene(true);
     })();
   </script>
 </body>
