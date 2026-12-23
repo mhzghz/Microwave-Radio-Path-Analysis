@@ -103,7 +103,7 @@ Move `rf3d.cgi` into `/www/cgi-bin` and `chmod +x rf3d.cgi`
 
 You'll need to update `path.cgi` so the URL points to your sever and the location of `rf3d.cgi`
 
-Optionally, run `mkdir /var/cache/rf3d` and `chown` to `www-data` or equiv. (and `chmod 700`) to cache the image tiles.
+Optionally, run `mkdir /var/cache/rf3d` and `chown` to `www-data` (or equiv.), also `chmod 700` the directory to cache the image tiles.
 
 This CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (with real OSM building footprints + satellite vegetation + 3D Fresnel tubes), including another attempt at proper "clutter" height generation from OpenStreetMap and NLCD data!
 
