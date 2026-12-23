@@ -1,4 +1,4 @@
-See notes related to SPLAT!: [www.gbppr.net/splat](www.gbppr.net/splat)
+See notes related to SPLAT!: [www.gbppr.net/splat](http://www.gbppr.net/splat)
 
 See notes related to the Microwave Radio Path Analysis CGI: [www.gbppr.net/splat/path.html](http://www.gbppr.net/splat/path.html)
 
