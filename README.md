@@ -53,11 +53,11 @@ Requires the installation of Geo::Coder::OSM (Perl) if you wish to calculate the
 
      $ sudo cpan Geo::Coder::OSM
 
-Requires the installation of GIS::Distance (Perl) if you wish to use Vincenty great-circle distance calculations: https://en.wikipedia.org/wiki/Vincenty's_formulae
+Requires the installation of GIS::Distance (Perl) if you wish to use Vincenty great-circle distance calculations: [wikipedia.org/wiki/Vincenty's_formulae](https://en.wikipedia.org/wiki/Vincenty's_formulae)
 
      $ sudo cpan GIS::Distance
 
-Requires U.S. National Land Cover Data (NLCD 2021): https://us-fcc.app.box.com/v/tvstudy-nlcd2021
+Requires U.S. National Land Cover Data (NLCD 2021): [us-fcc.app.box.com/v/tvstudy-nlcd201](https://us-fcc.app.box.com/v/tvstudy-nlcd2021)
 
 Requires the `ptelev` utility from the FCC's TVStudy program if you wish to calculate path land cover (U.S. only): [www.fcc.gov/oet/tvstudy](https://www.fcc.gov/oet/tvstudy)
 
