@@ -12,7 +12,7 @@ use constant EARTH_RADIUS_M => 6_378_137.0;   # Earth radius in meters: 6_378_13
 use constant C_GHZ_M        => 0.299792458;
 
 # ==================== PRODUCTION SECURITY CONFIG ====================
-my $DEFAULT_TITLE      = 'GBPPR Microwave RF Link 3D Viewer';
+my $DEFAULT_TITLE      = 'GBPPR Microwave RF Path 3D Viewer';
 my $DEFAULT_LOGO       = '';          # e.g. '/images/company_logo.png'
 my $ALLOW_URL_BRANDING = 0;           # Keep 0 for public internet (prevents ?title=/ ?logo= spoofing)
 my $MAX_QUERY_BYTES    = 2048;
