@@ -116,14 +116,16 @@ if ($params{raw} || $params{download}) {
 
 # Optional: free token from https://ion.cesium.com/ for Cesium World Terrain + OSM 3D Buildings.
 # Leave empty "" to use public Esri 3D Terrain + Esri Satellite Imagery (no token required).
-#my $ION_TOKEN = "";
-my $ION_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5c.....";
+my $ION_TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJub25jZSI6IlV5NmcydnFmNUtMZnI0dmMiLCJqdGkiOiIxZDc2NGE2NS0wZTIwLTQ0YmUtOGJiNS0yYmM1MjRhYzJmNzUiLCJpZCI6NTcyNDQ2LCJzdWIiOiJtaHpnaHoiLCJpc3MiOiJodHRwczovL2FwaS5jZXNpdW0uY29tIiwiYXVkIjoiTWljcm93YXZlIFBhdGggQW5hbHlzaXMiLCJpYXQiOjE3OTc4NDUwNjZ9.zCx_-Kt-ynQdpt3Ep0YydHBYKuy885xl8KdEd4IcWyE";
+
+my $refl_param = $params{refl} // $params{refl_point} // '';
+$refl_param = '' unless $refl_param =~ m{^[+-]?\d+(?:\.\d+)?$};
 
 my $enc_kml = url_encode($kml);
 my $raw_url = "/cgi-bin/view3d.cgi?kml=$enc_kml&raw=1";
 my $fname   = basename($disk_path);
 
-for ($raw_url, $fname, $ION_TOKEN) {
+for ($raw_url, $fname, $ION_TOKEN, $refl_param) {
     s/\\/\\\\/g;
     s/"/\\"/g;
 }
@@ -139,7 +141,8 @@ print <<"CFG";
     window.VIEW3D_CONFIG = {
       rawUrl: "$raw_url",
       fileName: "$fname",
-      ionToken: "$ION_TOKEN"
+      ionToken: "$ION_TOKEN",
+      reflParam: "$refl_param"
     };
   </script>
 CFG
@@ -266,10 +269,20 @@ print <<'HTML';
 
     <div class="row">
       <label for="fzInput">Fresnel (%)</label>
-	  <select id="fzInput"></select>
+      <select id="fzInput"></select>
+    </div>
+
+    <div class="row">
+      <label for="reflInput" id="reflLabel">Refl Point (mi)</label>
+      <input id="reflInput" type="number" step="0.01" min="0" placeholder="none">
     </div>
 
     <div class="divider"></div>
+
+    <label class="check-row">
+      <input type="checkbox" id="fillFresnelChk" checked>
+      <span>3D Filled Fresnel Zone</span>
+    </label>
 
     <label class="check-row">
       <input type="checkbox" id="clutter3dChk">
@@ -334,7 +347,8 @@ print <<'HTML';
       const R_EARTH = 6371000.0;
       const C_MPS = 299792458.0;
       const FT_TO_M = 0.3048;
-      const M_TO_MI = 1 / 1609.344;
+      const MI_TO_M = 1609.344;
+      const M_TO_MI = 1 / MI_TO_M;
       const K_FACTOR = 4.0 / 3.0;
       const STEPS = 200;
       const PROF_STEPS = 120;
@@ -419,7 +433,7 @@ print <<'HTML';
         const doc = new DOMParser().parseFromString(xmlText, "text/xml");
         const pms = Array.from(doc.getElementsByTagName("Placemark"));
         const points = [], towers = [];
-        let freqMhz = 915, fzPct = 100;
+        let freqMhz = 915, fzPct = 60, reflPt = null;
 
         for (const pm of pms) {
           const nameEl = pm.getElementsByTagName("name")[0];
@@ -431,7 +445,12 @@ print <<'HTML';
           const ls = pm.getElementsByTagName("LineString")[0];
           if (pt) {
             const c = pt.getElementsByTagName("coordinates")[0].textContent.trim().split(",");
-            points.push({ name, desc, lon: parseFloat(c[0]), lat: parseFloat(c[1]), alt: parseFloat(c[2] || 30) });
+            const ptObj = { name, desc, lon: parseFloat(c[0]), lat: parseFloat(c[1]), alt: parseFloat(c[2] || 30) };
+            if (/^Reflection Point$/i.test(name)) {
+              reflPt = ptObj;
+            } else {
+              points.push(ptObj);
+            }
           } else if (ls) {
             if (/Tower$/i.test(name)) {
               const tuples = ls.getElementsByTagName("coordinates")[0].textContent.trim().split(/\s+/);
@@ -455,11 +474,12 @@ print <<'HTML';
         const txAglM = towers[0] ? Math.max(0, towers[0].topM - towers[0].groundM) : tx.alt;
         const rxGroundM = towers[1] ? towers[1].groundM : 0;
         const rxAglM = towers[1] ? Math.max(0, towers[1].topM - towers[1].groundM) : rx.alt;
+        const reflDistM = reflPt ? haversineDistM(tx.lat, tx.lon, reflPt.lat, reflPt.lon) : null;
 
-        return { tx, rx, txGroundM, txAglM, rxGroundM, rxAglM, freqMhz, fzPct };
+        return { tx, rx, txGroundM, txAglM, rxGroundM, rxAglM, freqMhz, fzPct, reflDistM };
       }
 
-      function buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct) {
+      function buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct, reflDistM, includeShell) {
         const txTopM = state.txGroundM + txAglM;
         const rxTopM = state.rxGroundM + rxAglM;
         const totalDist = state.totalDistM;
@@ -468,6 +488,10 @@ print <<'HTML';
         const clearance = fzPct / 100.0;
 
         const los = [], fBot = [], fLeft = [], fRight = [];
+        const shellRings = [];
+        const shellStep = Math.max(1, Math.floor(STEPS / 40));
+        const sides = 8;
+
         for (let i = 0; i <= STEPS; i++) {
           const f = i / STEPS;
           const [lat, lon] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, f);
@@ -491,6 +515,60 @@ print <<'HTML';
           fBot.push(`        ${lon.toFixed(9)},${lat.toFixed(9)},${(losAlt - rf).toFixed(3)}`);
           fLeft.push(`        ${lLon.toFixed(9)},${lLat.toFixed(9)},${losAlt.toFixed(3)}`);
           fRight.push(`        ${rLon.toFixed(9)},${rLat.toFixed(9)},${losAlt.toFixed(3)}`);
+
+          if (includeShell && (i % shellStep === 0 || i === STEPS)) {
+            const ring = [];
+            for (let k = 0; k < sides; k++) {
+              const ang = (2 * Math.PI * k) / sides;
+              const latOff = rf * Math.cos(ang);
+              const altOff = rf * Math.sin(ang);
+              const [sLat, sLon] = Math.abs(latOff) > 0.01
+                ? offsetPoint(lat, lon, brg + Math.PI / 2, latOff)
+                : [lat, lon];
+              ring.push(`${sLon.toFixed(7)},${sLat.toFixed(7)},${(losAlt + altOff).toFixed(2)}`);
+            }
+            shellRings.push(ring);
+          }
+        }
+
+        let shellPlacemark = "";
+        if (includeShell && shellRings.length > 1) {
+          const polys = [];
+          for (let i = 0; i < shellRings.length - 1; i++) {
+            const r1 = shellRings[i], r2 = shellRings[i + 1];
+            for (let k = 0; k < sides; k++) {
+              const kn = (k + 1) % sides;
+              polys.push(
+                `      <Polygon><altitudeMode>absolute</altitudeMode>` +
+                `<outerBoundaryIs><LinearRing><coordinates>` +
+                `${r1[k]} ${r2[k]} ${r2[kn]} ${r1[kn]} ${r1[k]}` +
+                `</coordinates></LinearRing></outerBoundaryIs></Polygon>`
+              );
+            }
+          }
+          shellPlacemark = `
+  <Placemark>
+    <name>Fresnel Zone Shell</name>
+    <styleUrl>#polyFresShell</styleUrl>
+    <MultiGeometry>
+${polys.join("\n")}
+    </MultiGeometry>
+  </Placemark>`;
+        }
+
+        let reflPlacemark = "";
+        if (includeShell && reflDistM !== null && totalDist > 0) {
+          const fRefl = Math.max(0, Math.min(1, reflDistM / totalDist));
+          const [rLat, rLon] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, fRefl);
+          const lbl = currentUnit === "feet"
+            ? `${(reflDistM * M_TO_MI).toFixed(2)} mi from TX`
+            : `${(reflDistM / 1000).toFixed(2)} km from TX`;
+          reflPlacemark = `
+  <Placemark>
+    <name>Reflection Point</name>
+    <description><![CDATA[Reflection point: ${escXml(lbl)}]]></description>
+    <Point><altitudeMode>clampToGround</altitudeMode><coordinates>${rLon.toFixed(6)},${rLat.toFixed(6)},0</coordinates></Point>
+  </Placemark>`;
         }
 
         const pctLabel = fzPct !== 100 ? `${fzPct}% F1` : "1st Fresnel";
@@ -507,6 +585,7 @@ print <<'HTML';
   <Style id="linestyleRX"><LineStyle><color>ff000000</color><width>4</width></LineStyle></Style>
   <Style id="linestyleLOSseg"><LineStyle><color>ff0000ff</color><width>5</width></LineStyle></Style>
   <Style id="linestyleFres"><LineStyle><color>ffff0000</color><width>4</width></LineStyle></Style>
+  <Style id="polyFresShell"><PolyStyle><color>4cff901e</color><outline>0</outline></PolyStyle></Style>
   <Placemark>
     <name>${txName}</name>
     <description><![CDATA[${safeTxDesc}]]></description>
@@ -544,7 +623,7 @@ ${fLeft.join("\n")}
     <LineString><altitudeMode>absolute</altitudeMode><coordinates>
 ${fRight.join("\n")}
     </coordinates></LineString>
-  </Placemark>
+  </Placemark>${shellPlacemark}${reflPlacemark}
   <Placemark>
     <name>${rxName}</name>
     <description><![CDATA[${safeRxDesc}]]></description>
@@ -733,8 +812,11 @@ ${fRight.join("\n")}
       const rxAglInput = document.getElementById("rxAglInput");
       const freqInput = document.getElementById("freqInput");
       const fzInput = document.getElementById("fzInput");
+      const reflInput = document.getElementById("reflInput");
+      const reflLabel = document.getElementById("reflLabel");
+      const fillFresnelChk = document.getElementById("fillFresnelChk");
 
-	  for (let pct = 10; pct <= 600; pct += 10) {
+      for (let pct = 10; pct <= 600; pct += 10) {
         const option = document.createElement("option");
         option.value = pct;
         option.textContent = `${pct}%`;
@@ -756,6 +838,7 @@ ${fRight.join("\n")}
 
       let currentUnit = "feet";
       let currentDs = null;
+      let fresnelPrimitive = null;
       let lastKmlString = "";
       let clutterSamples = null;
       let profileSamples = []; // [{f, d1, lat, lon, groundM, nlcdCls}]
@@ -763,6 +846,10 @@ ${fRight.join("\n")}
 
       const clutterDs = new Cesium.CustomDataSource("NLCD Clutter");
       await viewer.dataSources.add(clutterDs);
+
+      // Reflection point 3D marker (point on ground + vertical bounce line to LOS)
+      const reflDs = new Cesium.CustomDataSource("Reflection Point");
+      await viewer.dataSources.add(reflDs);
 
       // Hover marker synced between 2D profile & 3D globe
       const hoverEntity = viewer.entities.add({
@@ -781,6 +868,7 @@ ${fRight.join("\n")}
         const factor = currentUnit === "feet" ? 1 / FT_TO_M : 1;
         txGroundNote.textContent = `${state.tx.name} Ground: ${(state.txGroundM * factor).toFixed(1)} ${suffix} AMSL`;
         rxGroundNote.textContent = `${state.rx.name} Ground: ${(state.rxGroundM * factor).toFixed(1)} ${suffix} AMSL`;
+        reflLabel.textContent = currentUnit === "feet" ? "Refl Point (mi)" : "Refl Point (km)";
       }
 
       async function sampleProfileTerrain() {
@@ -809,12 +897,214 @@ ${fRight.join("\n")}
 
       function getCurrentRfParamsM() {
         const factor = currentUnit === "feet" ? FT_TO_M : 1;
+        const rawRefl = parseFloat(reflInput.value);
+        let reflDistM = null;
+        if (reflInput.value.trim() !== "" && Number.isFinite(rawRefl) && rawRefl >= 0) {
+          reflDistM = currentUnit === "feet" ? rawRefl * MI_TO_M : rawRefl * 1000.0;
+        }
         return {
           txAglM: Math.max(0, (parseFloat(txAglInput.value) || 0) * factor),
           rxAglM: Math.max(0, (parseFloat(rxAglInput.value) || 0) * factor),
           freqMhz: Math.max(1, parseFloat(freqInput.value) || 915),
-          fzPct: Math.max(1, parseFloat(fzInput.value) || 100)
+          fzPct: Math.max(1, parseFloat(fzInput.value) || 60),
+          reflDistM
         };
+      }
+
+      function getObstacleAtF(f) {
+        if (!profileSamples.length) {
+          return {
+            groundM: state.txGroundM + (state.rxGroundM - state.txGroundM) * f,
+            clutterHM: 0
+          };
+        }
+        const exact = Math.max(0, Math.min(PROF_STEPS, f * PROF_STEPS));
+        const i0 = Math.floor(exact);
+        const i1 = Math.min(PROF_STEPS, i0 + 1);
+        const t = exact - i0;
+        const g0 = profileSamples[i0].groundM;
+        const g1 = profileSamples[i1].groundM;
+        const groundM = g0 + (g1 - g0) * t;
+
+        let clutterHM = 0;
+        if (clutter3dChk.checked) {
+          const pNear = profileSamples[Math.round(exact)];
+          if (pNear && pNear.nlcdCls && pNear.nlcdCls.type !== "none") {
+            const inp = clutterHeightInputs.get(pNear.nlcdCls.code);
+            const rawV = inp ? parseFloat(inp.value) : 0;
+            if (rawV > 0) clutterHM = rawV * (currentUnit === "feet" ? FT_TO_M : 1);
+          }
+        }
+        return { groundM, clutterHM };
+      }
+
+      function rebuildFresnelPrimitive() {
+        if (fresnelPrimitive) {
+          viewer.scene.primitives.remove(fresnelPrimitive);
+          fresnelPrimitive = null;
+        }
+        if (!fillFresnelChk.checked) return;
+
+        const { txAglM, rxAglM, freqMhz, fzPct } = getCurrentRfParamsM();
+        const txTopM = state.txGroundM + txAglM;
+        const rxTopM = state.rxGroundM + rxAglM;
+        const totalDist = state.totalDistM;
+        if (totalDist <= 0) return;
+
+        const wavelength = C_MPS / (freqMhz * 1e6);
+        const rEff = R_EARTH * K_FACTOR;
+        const clearance = fzPct / 100.0;
+
+        const N_TUBE = 60;
+        const M_RING = 12;
+        const rings = [];
+        const fBotArr = [];
+        const fArr = [];
+
+        for (let i = 0; i <= N_TUBE; i++) {
+          const f = 0.002 + (i / N_TUBE) * 0.996;
+          const [lat, lon] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, f);
+          const d1 = f * totalDist, d2 = totalDist - d1;
+          const losAlt = txTopM + (rxTopM - txTopM) * f - (d1 * d2) / (2.0 * rEff);
+          const rf = Math.max(0.1, clearance * Math.sqrt((wavelength * d1 * d2) / totalDist));
+
+          const [latN, lonN] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, Math.min(1, f + 0.002));
+          const brg = initialBearingRad(lat, lon, latN, lonN);
+
+          const ringVerts = [];
+          for (let k = 0; k < M_RING; k++) {
+            const ang = (2 * Math.PI * k) / M_RING;
+            const latOff = rf * Math.cos(ang);
+            const altOff = rf * Math.sin(ang);
+            const [sLat, sLon] = Math.abs(latOff) > 0.01
+              ? offsetPoint(lat, lon, brg + Math.PI / 2, latOff)
+              : [lat, lon];
+            ringVerts.push(Cesium.Cartesian3.fromDegrees(sLon, sLat, losAlt + altOff));
+          }
+          rings.push(ringVerts);
+          fBotArr.push(losAlt - rf);
+          fArr.push(f);
+        }
+
+        const clearColor = Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromBytes(45, 145, 255, 68));
+        const blockedColor = Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromBytes(255, 55, 40, 145));
+
+        const instances = [];
+        for (let i = 0; i < N_TUBE; i++) {
+          const r1 = rings[i], r2 = rings[i + 1];
+          const positions = new Float64Array(2 * M_RING * 3);
+          for (let k = 0; k < M_RING; k++) {
+            positions[k * 3]     = r1[k].x;
+            positions[k * 3 + 1] = r1[k].y;
+            positions[k * 3 + 2] = r1[k].z;
+            const j = M_RING + k;
+            positions[j * 3]     = r2[k].x;
+            positions[j * 3 + 1] = r2[k].y;
+            positions[j * 3 + 2] = r2[k].z;
+          }
+
+          const indices = new Uint16Array(M_RING * 6);
+          let p = 0;
+          for (let k = 0; k < M_RING; k++) {
+            const kn = (k + 1) % M_RING;
+            const a0 = k, a1 = kn, b0 = M_RING + k, b1 = M_RING + kn;
+            indices[p++] = a0; indices[p++] = b0; indices[p++] = a1;
+            indices[p++] = a1; indices[p++] = b0; indices[p++] = b1;
+          }
+
+          const fMid = 0.5 * (fArr[i] + fArr[i + 1]);
+          const fBotMid = 0.5 * (fBotArr[i] + fBotArr[i + 1]);
+          const obs = getObstacleAtF(fMid);
+          const isBlocked = fBotMid < (obs.groundM + obs.clutterHM);
+
+          const geom = new Cesium.Geometry({
+            attributes: {
+              position: new Cesium.GeometryAttribute({
+                componentDatatype: Cesium.ComponentDatatype.DOUBLE,
+                componentsPerAttribute: 3,
+                values: positions
+              })
+            },
+            indices: indices,
+            primitiveType: Cesium.PrimitiveType.TRIANGLES,
+            boundingSphere: Cesium.BoundingSphere.fromVertices(positions),
+            vertexFormat: Cesium.PerInstanceColorAppearance.FLAT_VERTEX_FORMAT
+          });
+
+          instances.push(new Cesium.GeometryInstance({
+            geometry: geom,
+            attributes: { color: isBlocked ? blockedColor : clearColor }
+          }));
+        }
+
+        fresnelPrimitive = new Cesium.Primitive({
+          geometryInstances: instances,
+          asynchronous: false,
+          appearance: new Cesium.PerInstanceColorAppearance({
+            flat: true,
+            translucent: true,
+            closed: false
+          })
+        });
+        viewer.scene.primitives.add(fresnelPrimitive);
+      }
+
+      function rebuildReflMarker() {
+        reflDs.entities.removeAll();
+        const { txAglM, rxAglM, reflDistM } = getCurrentRfParamsM();
+        const totalDist = state.totalDistM;
+        if (reflDistM === null || totalDist <= 0) return;
+
+        const fRefl = Math.max(0, Math.min(1, reflDistM / totalDist));
+        const [rLat, rLon] = interpolateGC(state.tx.lat, state.tx.lon, state.rx.lat, state.rx.lon, fRefl);
+        const obs = getObstacleAtF(fRefl);
+        const d1 = fRefl * totalDist, d2 = totalDist - d1;
+        const txTopM = state.txGroundM + txAglM;
+        const rxTopM = state.rxGroundM + rxAglM;
+        const losAlt = txTopM + (rxTopM - txTopM) * fRefl - (d1 * d2) / (2.0 * R_EARTH * K_FACTOR);
+
+        const distDisp = currentUnit === "feet"
+          ? `${(reflDistM * M_TO_MI).toFixed(2)} mi`
+          : `${(reflDistM / 1000).toFixed(2)} km`;
+        const unitLbl = currentUnit === "feet" ? "ft" : "m";
+        const uFac = currentUnit === "feet" ? (1 / FT_TO_M) : 1;
+
+        reflDs.entities.add({
+          name: `Reflection Point (${distDisp})`,
+          description: `<b>Reflection Point</b><br/>Distance from TX: ${distDisp}<br/>Ground: ${(obs.groundM * uFac).toFixed(1)} ${unitLbl} AMSL`,
+          position: Cesium.Cartesian3.fromDegrees(rLon, rLat, obs.groundM),
+          point: {
+            pixelSize: 12,
+            color: Cesium.Color.ORANGE,
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 2,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY
+          },
+          label: {
+            text: `Refl (${distDisp})`,
+            font: "12px sans-serif",
+            fillColor: Cesium.Color.ORANGE,
+            outlineColor: Cesium.Color.BLACK,
+            outlineWidth: 3,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            pixelOffset: new Cesium.Cartesian2(0, -16),
+            disableDepthTestDistance: Number.POSITIVE_INFINITY
+          }
+        });
+
+        reflDs.entities.add({
+          polyline: {
+            positions: [
+              Cesium.Cartesian3.fromDegrees(rLon, rLat, obs.groundM),
+              Cesium.Cartesian3.fromDegrees(rLon, rLat, Math.max(obs.groundM + 1, losAlt))
+            ],
+            width: 2.5,
+            material: new Cesium.PolylineDashMaterialProperty({
+              color: Cesium.Color.ORANGE,
+              dashLength: 12
+            })
+          }
+        });
       }
 
       function drawProfile2D() {
@@ -834,7 +1124,7 @@ ${fRight.join("\n")}
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, cssW, cssH);
 
-        const { txAglM, rxAglM, freqMhz, fzPct } = getCurrentRfParamsM();
+        const { txAglM, rxAglM, freqMhz, fzPct, reflDistM } = getCurrentRfParamsM();
         const txTopM = state.txGroundM + txAglM;
         const rxTopM = state.rxGroundM + rxAglM;
         const totalDist = state.totalDistM || 1;
@@ -849,7 +1139,6 @@ ${fRight.join("\n")}
 
         const useClutter = clutter3dChk.checked;
 
-        // Compute curved-earth-adjusted terrain, clutter, LOS, and Fresnel bounds
         const data = [];
         let minY = Infinity, maxY = -Infinity;
         let worstClearM = Infinity, worstIdx = 0;
@@ -935,7 +1224,7 @@ ${fRight.join("\n")}
         ctx.fillStyle = "#5c4d3c";
         ctx.fill();
 
-        // Clutter bars on top of terrain (when enabled)
+        // Clutter bars on top of terrain
         if (useClutter) {
           const stepW = plotW / PROF_STEPS + 0.8;
           for (const d of data) {
@@ -969,7 +1258,7 @@ ${fRight.join("\n")}
           ctx.lineTo(xOf(data[i].p.f), yOf(data[i].fBotM));
         }
         ctx.closePath();
-        ctx.fillStyle = worstClearM >= 0 ? "rgba(66, 133, 244, 0.22)" : "rgba(234, 67, 53, 0.24)";
+        ctx.fillStyle = worstClearM >= 0 ? "rgba(66, 133, 244, 0.24)" : "rgba(234, 67, 53, 0.26)";
         ctx.fill();
 
         // Fresnel top & bottom lines
@@ -1001,6 +1290,40 @@ ${fRight.join("\n")}
         ctx.moveTo(xOf(1), yOf(state.rxGroundM));
         ctx.lineTo(xOf(1), yOf(rxTopM));
         ctx.stroke();
+
+        // Reflection point marker on 2D chart
+        if (reflDistM !== null && totalDist > 0) {
+          const fRefl = Math.max(0, Math.min(1, reflDistM / totalDist));
+          const rx = xOf(fRefl);
+          const obs = getObstacleAtF(fRefl);
+          const bulgeR = ((fRefl * totalDist) * ((1 - fRefl) * totalDist)) / (2.0 * rEff);
+          const ry = yOf(obs.groundM + bulgeR);
+
+          ctx.save();
+          ctx.strokeStyle = "#ffa726";
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(rx, padT);
+          ctx.lineTo(rx, padT + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = "#ffa726";
+          ctx.beginPath();
+          ctx.moveTo(rx, ry - 5);
+          ctx.lineTo(rx + 5, ry);
+          ctx.lineTo(rx, ry + 5);
+          ctx.lineTo(rx - 5, ry);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.font = "bold 10px sans-serif";
+          ctx.textAlign = fRefl > 0.85 ? "right" : "left";
+          ctx.textBaseline = "top";
+          ctx.fillText(`Refl ${(reflDistM * distFactor).toFixed(2)} ${distLbl}`, fRefl > 0.85 ? rx - 4 : rx + 4, padT + 2);
+          ctx.restore();
+        }
 
         // Hover crosshair
         if (hoverIdx >= 0 && hoverIdx < data.length) {
@@ -1098,7 +1421,6 @@ ${fRight.join("\n")}
           return matchNlcdClass(pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]);
         }
 
-        // Tag centerline NLCD class for the 2D profile chart
         for (const pt of profileSamples) {
           pt.nlcdCls = readNlcdAt(pt.lat, pt.lon);
         }
@@ -1150,6 +1472,7 @@ ${fRight.join("\n")}
         clutterDs.entities.removeAll();
         if (!clutter3dChk.checked || !clutterSamples) {
           clutterStatus.textContent = "";
+          rebuildFresnelPrimitive();
           drawProfile2D();
           return;
         }
@@ -1195,6 +1518,7 @@ ${fRight.join("\n")}
           count++;
         }
         clutterStatus.textContent = `Showing ${count} 3D clutter objects`;
+        rebuildFresnelPrimitive();
         drawProfile2D();
       }
 
@@ -1218,12 +1542,16 @@ ${fRight.join("\n")}
         if (clutter3dChk.checked) redrawClutter();
       });
 
+      fillFresnelChk.addEventListener("change", () => rebuildFresnelPrimitive());
+
       async function renderScene(zoomAfter) {
-        const { txAglM, rxAglM, freqMhz, fzPct } = getCurrentRfParamsM();
+        const { txAglM, rxAglM, freqMhz, fzPct, reflDistM } = getCurrentRfParamsM();
 
-        lastKmlString = buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct);
-        const kmlDoc = new DOMParser().parseFromString(lastKmlString, "text/xml");
+        // Keep internal Cesium KML lightweight (3D filled shell is drawn by rebuildFresnelPrimitive)
+        const viewKml = buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct, reflDistM, false);
+        lastKmlString = buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct, reflDistM, true);
 
+        const kmlDoc = new DOMParser().parseFromString(viewKml, "text/xml");
         const newDs = await Cesium.KmlDataSource.load(kmlDoc, {
           camera: viewer.scene.camera,
           canvas: viewer.scene.canvas
@@ -1231,6 +1559,8 @@ ${fRight.join("\n")}
 
         if (currentDs) viewer.dataSources.remove(currentDs, true);
         currentDs = await viewer.dataSources.add(newDs);
+        rebuildFresnelPrimitive();
+        rebuildReflMarker();
         if (zoomAfter) await viewer.flyTo(currentDs, { duration: 0 });
         drawProfile2D();
       }
@@ -1246,18 +1576,28 @@ ${fRight.join("\n")}
           inp.value = ((parseFloat(inp.value) || 0) * conv).toFixed(1);
         }
 
+        if (reflInput.value.trim() !== "") {
+          const rv = parseFloat(reflInput.value);
+          if (Number.isFinite(rv)) {
+            reflInput.value = (newUnit === "feet" ? rv / 1.609344 : rv * 1.609344).toFixed(2);
+          }
+        }
+
         currentUnit = newUnit;
         updateGroundNotes();
+        rebuildReflMarker();
         if (clutter3dChk.checked) redrawClutter();
         else drawProfile2D();
       });
 
+      fzInput.addEventListener("change", () => renderScene(false));
       document.getElementById("applyBtn").addEventListener("click", () => renderScene(false));
       document.getElementById("zoomBtn").addEventListener("click", () => {
         if (currentDs) viewer.flyTo(currentDs, { duration: 0.5 });
       });
       document.getElementById("dlBtn").addEventListener("click", () => {
-        if (!lastKmlString) return;
+        const { txAglM, rxAglM, freqMhz, fzPct, reflDistM } = getCurrentRfParamsM();
+        lastKmlString = buildKmlString(state, txAglM, rxAglM, freqMhz, fzPct, reflDistM, true);
         const blob = new Blob([lastKmlString], { type: "application/vnd.google-earth.kml+xml" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1278,7 +1618,6 @@ ${fRight.join("\n")}
           const octx = outCanvas.getContext("2d");
           octx.drawImage(glCanvas, 0, 0);
 
-          // Composite the 2D profile overlay onto the saved JPEG if visible
           if (!profileBox.classList.contains("collapsed")) {
             const glRect = glCanvas.getBoundingClientRect();
             const bxRect = profileBox.getBoundingClientRect();
@@ -1328,7 +1667,7 @@ ${fRight.join("\n")}
         }
       });
 
-      for (const inp of [txAglInput, rxAglInput, freqInput, fzInput]) {
+      for (const inp of [txAglInput, rxAglInput, freqInput, reflInput]) {
         inp.addEventListener("keydown", e => {
           if (e.key === "Enter") renderScene(false);
         });
@@ -1342,10 +1681,15 @@ ${fRight.join("\n")}
       txAglInput.value = (state.txAglM / FT_TO_M).toFixed(1);
       rxAglInput.value = (state.rxAglM / FT_TO_M).toFixed(1);
       freqInput.value = state.freqMhz;
-	  //fzInput.value = state.fzPct >= 10 && state.fzPct <= 600 && state.fzPct % 10 === 0 ? state.fzPct : 60;
-	  fzInput.value = 60;
-      updateGroundNotes();
+      fzInput.value = 60;
 
+      if (cfg.reflParam !== "") {
+        reflInput.value = parseFloat(cfg.reflParam).toFixed(2);
+      } else if (state.reflDistM !== null) {
+        reflInput.value = (state.reflDistM * M_TO_MI).toFixed(2);
+      }
+
+      updateGroundNotes();
       await sampleProfileTerrain();
       await renderScene(true);
     })();
