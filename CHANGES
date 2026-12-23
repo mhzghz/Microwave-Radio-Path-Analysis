@@ -1,0 +1,74 @@
+# GBPPR Microwave Radio Path Analysis (`path.cgi`) — Changelog & Features
+
+Summary of new features, performance improvements, and RF engineering fixes applied to `path.cgi`.
+
+---
+
+## 1. New Feature: TAP-Style Terrain Reflection Analysis (`TerrainProfile-ref.png`, `LULCProfile1-ref.png`)
+* **Terrain-Aware $K$-Sweep:** Scans raw AMSL terrain elevations in `profile-k.gp` across $K \in [2/3, 4/3]$ (expanded automatically if the user's selected `$k` lies outside that range) to locate interior points that satisfy specular reflection geometry ($h_1 / d_1 = h_2 / d_2$) and clear both site horizons.
+* **Two-Leg Blockage Check:** Verifies line-of-sight along both reflected legs ($\text{TX} \to \text{reflection point} \to \text{RX}$) in $K_{\text{spec}}$-curved coordinates using a peak-preserved terrain profile so terrain-blocked bounces are filtered out.
+* **Fresnel Null, Land Cover & Pattern Discrimination:**
+  * Computes Fresnel zone number $N = (c_i / r_1)^2$ and total phase $\pi(N + 1)$, highlighting destructive even-Fresnel nulls ($N \approx 2, 4, 6$).
+  * Maps NLCD 2021 land cover from `lulc1.gp` to surface reflectivity $\rho_0$ (e.g., Open Water `0.90`, Wetlands `0.45–0.65`, Forest `0.05`; defaults to `0.70` outside the U.S.).
+  * Scales $\rho_0$ by TX and RX vertical 3 dB antenna discrimination to compute $\rho_{\text{eff}}$ and resultant fade depth (dB).
+* **Separate Preview Plots & Summary:**
+  * Generates isolated `TerrainProfile-ref.png` and `LULCProfile1-ref.png` preview images (leaving `TerrainProfile1.png` and `LULCProfile1.png` untouched for verification).
+  * Draws the reflected path as a heavy black dashed line (`lw 3.5 lc rgb "black" dashtype 2`) with an orange bounce-point marker (`#FF6600`) and distance label.
+  * Displays a **Worst-Case Terrain Reflection** row in the Link Budget Summary table and embeds the preview plots on the results page.
+* Also fixes the Boithias `$d1` TX/RX distance direction bug when `RX > TX`.
+
+---
+
+## 2. New Feature: Directional Received Power Map (`DirMap.png`)
+* Adds a directional SPLAT! `-dbm` received-power coverage plot alongside the existing omnidirectional `-L` path loss plots (`LossMap1.png` / `LossMap2.png`).
+* Generates dedicated `tx-dir.qth`, `tx-dir.lrp` (with EIRP in dBm), `tx-dir.az` (Gaussian azimuth pattern rotated to True North azimuth `$AZSP`, `-60 dB` rear floor), and `tx-dir.el` (tilted toward RX using `-$tr_deg`).
+* Uses a minimum `10°` display lobe when `$tx_ant_bw < 10°` so SPLAT!'s 1° `.az` pattern grid renders cleanly without aliasing.
+* Sets the `-db` contour floor to 10 dB below the receiver BER threshold (adjusted for RX antenna gain and feedline loss).
+* Embedded in both the web results page and the PDF report (`index5.html`).
+
+---
+
+## 3. Speed & Performance Improvements
+* **Parallel Coverage & AI Jobs:** Forks `TopoMap.png`, `LossMap2`, `LOSMap`, diversity maps, `DirMap.png`, and `rf_link_report.pl` into background workers (`@bg_pids`) using isolated per-PID `_topo_tmp_$$` working directories.
+* **Fast NLCD Land Cover (`LULC`):** Replaced 200+ `lib/ptelev 13` subprocess calls with pure-Perl direct geodesy (`_direct_point()`), and parallelized `lib/ptelev 15` lookups across up to 8 forked workers.
+* **Eliminated Redundant SPLAT! Work:** Removed the discarded `-o TopoMap` rasterization from U.S. terrain-profile SPLAT! runs (since `render_topo_path_map()` generates `TopoMap.png`).
+* **Perl Built-ins Instead of Shell Utilities:** Replaced `/bin/cp`, `ln -s`, `/bin/mv`, `head`, `tail`, and `sed` invocations with `symlink()`, `rename()`, and single-pass Perl parsing of `profile.gp`.
+* **Faster ImageMagick Pipeline:** Combined `identify`, pixel `(0,0)` color check, and `%@` trim-box detection into a single `convert` call; switched intermediate map composites to uncompressed `.miff`; merged the two-step `TerrainProfile1.png` watermark into one `convert` call; and cleaned up temporary `_topo_tmp_$$` files.
+* **Non-blocking Geocoding:** Added a 5-second timeout and User-Agent to `Geo::Coder::OSM` (`LWP::UserAgent`) so slow Nominatim responses cannot stall the CGI.
+* **PDF Ready Before Display:** Moved `index1..5.html` and `htmldoc` PDF generation ahead of hiding the browser loading spinner so the PDF download link works immediately when the page finishes loading.
+
+---
+
+## 4. RF Math & Engineering Accuracy Fixes
+* **Base-10 Logarithms (`log10` vs. `log`):** Fixed natural-log (`ln`) bugs in Space Diversity improvement (`$Isd_itm_db` / `$Isd_itm_db_rain`), path reflection fade depth (`20 * log10($Arx)`), and ITU-R P.526-14 smooth-earth diffraction loss (`$FX`, `$GY1`, `$GY2`, clamped at `>= 0`).
+* **Crane Rain Attenuation Model:**
+  * Fixed the `6–7 GHz` vertical polarization exponent typo (`1.012` → `1.312`).
+  * Extended the coefficient table through `40 GHz` (eliminating a divide-by-zero crash at `>= 25 GHz`) and guarded `$rate <= 0` / `< 1 GHz`.
+  * Removed the redundant `* $rain_eff_km` multiplier that double-counted path reduction.
+* **Atmospheric & Fog Losses:**
+  * Fixed ITU-R P.676-3 oxygen attenuation parentheses in `$oxya` and `$oxyb`.
+  * Computed water vapor density (`$wvd`) from `$vapor_p` and `$temp_k` via the ideal gas law when not user-supplied.
+  * Fixed fog attenuation to use `$rain_eff_km` (km) instead of `$rain_eff_mi` (miles) to match `$af` units.
+* **Transmission Line (`Cable()`):**
+  * Fixed bitwise `&` typo (`0.00012 & $frq_mhz` → `*`) in `RFS FLEXWELL E105` and `EP105`.
+  * Fixed `$cab_desc2` overwrite in `Andrew HELIAX EW17` and copy-paste labels in `Belden 8237` / `8267`.
+  * Added out-of-band attenuation penalties for `Times Microwave LMR-240` through `LMR-1700`.
+* **Composite Fade Margins (`composite_fm()`):** Unified all `dfm`/`eifm`/`aifm` branches so `eifm` and `aifm` are included even when `dfm == 0`, and rain composite margins are always computed.
+* **Azimuth, Tilt & Diversity:**
+  * Added an identical-coordinate guard and true spherical back-azimuth calculation for `$AZLP`.
+  * Separated TX/RX mechanical tilt (`$tr_deg`, `$rt_deg`) with proper Earth-curvature subtraction and `$tilt == 0` / `$tan_out <= 0` guards.
+  * Fixed Vigants space diversity gain ratio `$V` (`10 ** (($div_ant_dbi - $rx_ant_gain_dbi) / 20)`) and `<= 1` boundary checks in `$Ifd_itm`, `$Ifd_itm_rain`, and `$Ihd_itm`.
+* **FCC & Safety Checks:**
+  * Fixed FCC Part 74.644 max EIRP (`$MAXEIRP` instead of hardcoded `30` dBW, path-length penalty applied only when `$dist_km < $path_min`, mW converted from dBm).
+  * Added missing `int()` rounding in FCC OET Bulletin 65 RF safety distances and power density.
+  * Fixed terrain roughness clamping (`elsif ($rough_calc_m > 42)`) and `$dist_km == 10` divide-by-zero in amplitude dispersion fading.
+
+---
+
+## 5. Bug Fixes & Cleanup
+* Fixed `sub System` to accept its command parameter instead of relying solely on global `$args`.
+* Fixed `PathProfile1.png` missing in International non-diversity mode by renaming `profile.gp` / `reference.gp` / `curvature.gp` before the reverse SPLAT! run.
+* Fixed `$tx_ant_gain_radome` sanitization (previously `$rx_ant_gain_radome` was sanitized twice) and added a `60%` Fresnel default if `$nth` is blank.
+* Fixed U.S. state code mapping (`Arizona` → `AZ`; added `Arkansas` → `AR` and `New Jersey` → `NJ`).
+* Fixed `$obj2_nodiv_fs_per <= 0` overwriting `$obj_nodiv_fs_per`, `$city_tx` appearing in the RX column, and `$ht_hrbwet_ft` appearing as meters.
+* Added `mkdir "tmp"` guard and fixed `$DEBUG == 1` cleanup to unlink actual site/path filenames, `tx-dir.*`, and temporary `-ref.gp` files.
