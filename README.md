@@ -1,8 +1,8 @@
-See notes related to SPLAT!: http://www.gbppr.net/splat/
+See notes related to SPLAT!: [www.gbppr.net/splat](www.gbppr.net/splat)
 
-See notes related to the Microwave Radio Path Analysis CGI: http://www.gbppr.net/splat/path.html
+See notes related to the Microwave Radio Path Analysis CGI: [www.gbppr.net/splat/path.html](http://www.gbppr.net/splat/path.html)
 
-Requires a slightly modified version of SPLAT! v2.0-alpha: https://github.com/hoche/splat
+Requires a slightly modified version of SPLAT! v2.0-alpha: [www.github.com/hoche/splat](https://github.com/hoche/splat)
 
 Download `splat-new.tgz`, then:
      
