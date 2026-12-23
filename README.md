@@ -85,7 +85,7 @@ It is available here as `splat-hd.tgz`: [archive.org/details/sdf-hd](https://arc
 ![Example HD land cover profile](LULCProfile1-hd.png)
 
 
-**v3.0 now as some AI slop!**
+**v3.0 now has some AI slop!**
 
 These below options may require running: `cpanm GD LWP::UserAgent LWP::Protocol::https`
 
