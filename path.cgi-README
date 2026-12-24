@@ -45,11 +45,15 @@ RF & Propagation Modeling:
       - Free-space and ITWOMv3 received signal levels (dBm and uV)
       - Thermal fade margin and composite fade margin (dispersive, external
         interference, and adjacent channel fade margins)
-  * Reliability & Diversity (Vigants-Barnett):
-      - Multipath outage probability (SES/year) and availability (%)
-      - Vertical space diversity (ideal & odd half-wavelength spacing checks,
-        Vigants improvement factor)
-      - Frequency diversity (> 2 GHz) and hybrid (space + frequency) diversity
+  * Reliability & Diversity (Vigants-Barnett & ITU-R P.530):
+      - Vigants-Barnett multipath outage probability (SES/year) & availability
+        (%) with vertical space diversity (ideal & odd half-wavelength checks),
+        frequency diversity (> 2 GHz), and hybrid (space + frequency) diversity
+      - ITU-R P.530-18/19 multipath fade occurrence factor (p0), geoclimatic
+        factor (K), subrefractive parameter (vsr), mean terrain clearance (hc),
+        worst-month availability, and annual outage/availability (DeltaG), using
+        official LogK.csv and dN75.csv 0.25-deg bilinear grid interpolation
+        (with automatic ITU-R P.530-15/16 analytical fallback if CSVs are absent)
       - Comparisons against Bell System Short-Haul, Bell System Long-Haul, and
         ITU-R High-Grade targets
   * Regulatory & RF Safety Checks:
@@ -76,11 +80,29 @@ Generated Charts, Maps & Reports:
       - LossMap1.png / 2.png : Omnidirectional ITWOM path loss (+ -div)
       - DirMap.png           : Directional ITWOM received power (-dbm) with
                                Gaussian azimuth/elevation pattern and downtilt
-  * Interactive Maps & Exports:
-      - DirMap_viewer.html (and TopoMap_viewer.html if patched):
-          Interactive Leaflet viewer with Esri Satellite, USGS Topo, USGS
-          Imagery+Topo, OpenTopoMap, and OpenStreetMap layers, RF opacity
-          slider, KML/KMZ download, and client-side JPEG export.
+  * Interactive Maps, 3D Google Earth & Exports:
+      - DirMap_viewer.html   : Interactive Leaflet viewer with Esri Satellite,
+                               USGS Topo, USGS Imagery+Topo, OpenTopoMap, and
+                               OpenStreetMap layers, RF opacity slider,
+                               DirMap.kml/kmz download, and JPEG export.
+      - TopoMap_viewer.html  : Interactive Leaflet path map (if patched) with
+                               TX/RX & reflection point markers, basemap
+                               switcher, TopoMap.kml/kmz download, and JPEG
+                               export.
+      - <TX>-to-<RX>-GoogleEarth3D.kmz / .kml (if patched):
+                               Pathloss-style Google Earth Pro 3D KML/KMZ with:
+                                 * Cyan ground path clamped to terrain
+                                 * Red direct LOS beam (K-factor curved)
+                                 * Translucent 60% (red) and 100% (green) 3D
+                                   Fresnel zone cones (ellipsoids)
+                                 * Grey extruded Fresnel-bottom curtain with
+                                   yellow top edge
+                                 * Vertical yellow clearance sticks and
+                                   clickable yellow dots with HTML popup
+                                   balloons (Point #, TX/RX distance, DMS and
+                                   decimal Lat/Lon, elevation ft/m, and Fresnel
+                                   clearance ft/m with obstruction highlight)
+                                 * Extruded TX/RX antenna site pushpins
       - <RX>-to-<TX>.pdf     : Combined multi-page PDF report (htmldoc)
       - <TX>-to-<RX>-3D.kml  : 3D KML path export via splat_kml_to_3d.py
 
@@ -107,6 +129,12 @@ Edit these variables near the top of path.cgi to match your server:
 
   $topo_xml            Default: "/var/www/html/cgi-bin/conf/usgs_topo.xml"
                        GDAL WMS/TMS XML configuration for USGS Topo tiles.
+
+  $p530_dir            Default: "/var/www/html/cgi-bin/conf/p530"
+                       Directory containing official ITU-R P.530-18/19 CSV
+                       grids (LogK.csv, dN75.csv, LatitudeQuarterDegree.csv,
+                       LongitudeQuarterDegree.csv). If absent, falls back to
+                       ITU-R P.530-15/16 analytical equations.
 
   $splatdir            Default: "/usr/splat/sdf"
                        Directory containing 3-arc-sec .sdf elevation tiles and
@@ -270,12 +298,14 @@ Step 1: Install System Packages
     gdal-bin \
     htmldoc \
     zip \
+    unzip \
     fonts-dejavu-core \
     gsfonts
 
   Notes:
     * libperl4-corelibs-perl provides flush.pl (require "flush.pl";) on
       modern Perl 5.x installations.
+    * zip is used to package DirMap.kmz, TopoMap.kmz, and GoogleEarth3D.kmz.
     * Verify gnuplot has pngcairo support:
         gnuplot -e "set term pngcairo"
 
@@ -306,7 +336,27 @@ Step 3: Install SPLAT! and Terrain / Land Cover Data
        /usr/local/bin/rf_link_report.pl
      Or set $do_ai = "no" in path.cgi.
 
-Step 4: Create GDAL USGS Topo XML Config
+Step 4: Install Official ITU-R P.530 Digital CSV Grids
+------------------------------------------------------
+  Download the official ITU-R P.530 Recommendation ZIP archive
+  (R-REC-P.530-19-202509-I!!ZIP-E.zip or R-REC-P.530-18-202109-I!!ZIP-E.zip)
+  from:
+    https://www.itu.int/rec/R-REC-P.530/en
+
+  Extract the required 0.25-degree grid CSV files into
+  /var/www/html/cgi-bin/conf/p530/:
+
+    sudo mkdir -p /var/www/html/cgi-bin/conf/p530
+    sudo unzip -j R-REC-P.530-19-*.zip \
+      "*LogK.csv" "*dN75.csv" \
+      "*LatitudeQuarterDegree.csv" "*LongitudeQuarterDegree.csv" \
+      -d /var/www/html/cgi-bin/conf/p530/
+    sudo chmod 644 /var/www/html/cgi-bin/conf/p530/*.csv
+
+  (If these CSVs are not installed, path.cgi will automatically fall back to
+  the ITU-R P.530-15/16 analytical formula.)
+
+Step 5: Create GDAL USGS Topo XML Config
 ----------------------------------------
   sudo mkdir -p /var/www/html/cgi-bin/conf
 
@@ -338,7 +388,7 @@ Step 4: Create GDAL USGS Topo XML Config
   Verify GDAL can read it as the Apache user:
     sudo -u www-data gdalinfo /var/www/html/cgi-bin/conf/usgs_topo.xml
 
-Step 5: Deploy path.cgi and Asset Directories
+Step 6: Deploy path.cgi and Asset Directories
 ---------------------------------------------
   Because path.cgi writes output into tmp/MM-DD/<RAN>/ and uses relative paths
   (tmp/..., ../pdf/..., ../../../../pics/logo.gif), install it into
@@ -396,7 +446,7 @@ Step 3: Edit /etc/apache2/sites-available/000-default.conf
           Require all granted
       </Directory>
 
-      # Serve generated images, PDFs, KMLs, and Leaflet HTML viewers statically
+      # Serve generated images, PDFs, KMLs, KMZs, and Leaflet HTML statically
       <Directory /var/www/html/cgi-bin/tmp>
           Options -ExecCGI -Indexes +FollowSymLinks
           RemoveHandler .cgi .pl
@@ -404,7 +454,7 @@ Step 3: Edit /etc/apache2/sites-available/000-default.conf
           Require all granted
       </Directory>
 
-      # Block direct web access to GDAL XML config
+      # Block direct web access to GDAL XML config and ITU-R P.530 CSV grids
       <Directory /var/www/html/cgi-bin/conf>
           Require all denied
       </Directory>
@@ -429,6 +479,15 @@ Automatic Cleanup of tmp/:
 
     15 3 * * * root find /var/www/html/cgi-bin/tmp -mindepth 2 -maxdepth 2 -type d -mtime +7 -exec rm -rf {} +
 
+Google Earth 3D Tips:
+  * Open the generated *-GoogleEarth3D.kmz (or .kml) in Google Earth Pro
+    desktop with both "Terrain" and "3D Buildings" enabled under Layers.
+  * In Google Earth's Places panel, you can toggle "60% Fresnel Zone Cone (3D)",
+    "100% First Fresnel Zone Cone (3D)", "Fresnel Vertical Clearance Sticks",
+    and "Profile Clearance Points" independently.
+  * Click any yellow dot along the ground path to open the Fresnel - Ground
+    Clearance popup balloon (clearance turns red if < 0 ft).
+
 Common Issues:
   * 500 Internal Server Error on images/HTML inside tmp/:
       ScriptAlias is still active for /cgi-bin/. Switch to Options +ExecCGI +
@@ -444,7 +503,13 @@ Common Issues:
   * "run_splat_topo: no bounds found for LOSMap.png":
       Ensure run_splat_topo passes -geo when -c is used so SPLAT! writes
       LOSMap.geo when TX+RX crosses a different 1-degree SDF tile boundary than
-      TX alone.
+      TX alone. (If your SPLAT! binary only writes .geo with .ppm output, omit
+      -png for -c runs inside run_splat_topo; run_splat_topo converts .ppm to
+      .png automatically.)
+
+  * ITU-R P.530 shows "Analytical Fallback" instead of "LogK/dN75 Grid":
+      Verify LogK.csv and dN75.csv exist in /var/www/html/cgi-bin/conf/p530/
+      with readable permissions (644) for www-data.
 
   * Timeouts on "High / Slow" resolution:
       Increase Apache Timeout (e.g. 300 or 600) and verify /usr/splat/sdf-hd
