@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""
+USGS 3DEP Airborne LiDAR Corridor Extractor (laspy[lazrs] edition)
+Traverses EPT octree & streams .laz tiles along a microwave path.
+"""
+
+import argparse
+import concurrent.futures
+import csv
+import gzip
+import io
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import laspy
+import numpy as np
+
+RESOURCES_URL = "https://raw.githubusercontent.com/hobuinc/usgs-lidar/master/boundaries/resources.geojson"
+DEFAULT_CACHE = "/var/cache/usgs-lidar/usgs_lidar_resources.geojson"
+CACHE_MAX_AGE = 30 * 86400
+EARTH_R_M     = 6378137.0
+
+
+def parse_k_factor(val):
+    s = str(val).strip().lower()
+    if s in ("inf", "infinity", "flat"):
+        return 0.0
+    if "/" in s:
+        num, den = s.split("/", 1)
+        d = float(den)
+        if d == 0:
+            return 0.0
+        return float(num) / d
+    return float(s)
+
+
+def lonlat_to_3857(lon, lat):
+    x = EARTH_R_M * math.radians(lon)
+    lat_c = max(-85.05112878, min(85.05112878, lat))
+    y = EARTH_R_M * math.log(math.tan(math.pi / 4.0 + math.radians(lat_c) / 2.0))
+    return x, y
+
+
+def fetch_bytes(url, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": "GBPPR-PathAnalysis-LiDAR/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def load_resources_geojson(cache_path, refresh=False):
+    if not refresh and os.path.isfile(cache_path):
+        age = time.time() - os.path.getmtime(cache_path)
+        if age < CACHE_MAX_AGE and os.path.getsize(cache_path) > 10000:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    print(f"Downloading USGS 3DEP boundaries index to {cache_path} ...")
+    data = fetch_bytes(RESOURCES_URL, timeout=60).decode("utf-8")
+    os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+    with open(cache_path, "w", encoding="utf-8") as f:
+        f.write(data)
+    return json.loads(data)
+
+
+def point_in_ring(x, y, ring):
+    inside = False
+    n = len(ring)
+    j = n - 1
+    for i in range(n):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-18) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def point_in_geom(lon, lat, geom):
+    gtype = geom.get("type")
+    coords = geom.get("coordinates", [])
+    if gtype == "Polygon":
+        if not coords or not point_in_ring(lon, lat, coords[0]):
+            return False
+        return not any(point_in_ring(lon, lat, hole) for hole in coords[1:])
+    elif gtype == "MultiPolygon":
+        for poly in coords:
+            if poly and point_in_ring(lon, lat, poly[0]):
+                if not any(point_in_ring(lon, lat, hole) for hole in poly[1:]):
+                    return True
+    return False
+
+
+def geom_bbox(geom):
+    gtype = geom.get("type")
+    coords = geom.get("coordinates", [])
+    xs, ys = [], []
+    if gtype == "Polygon":
+        for ring in coords:
+            for pt in ring:
+                xs.append(pt[0]); ys.append(pt[1])
+    elif gtype == "MultiPolygon":
+        for poly in coords:
+            for ring in poly:
+                for pt in ring:
+                    xs.append(pt[0]); ys.append(pt[1])
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def extract_year(name):
+    years = re.findall(r"(?:19|20)\d{2}", name or "")
+    return int(years[-1]) if years else 0
+
+
+def find_matching_datasets(geojson, lat1, lon1, lat2, lon2, all_surveys=False):
+    p_min_x, p_max_x = min(lon1, lon2) - 0.01, max(lon1, lon2) + 0.01
+    p_min_y, p_max_y = min(lat1, lat2) - 0.01, max(lat1, lat2) + 0.01
+    n_samples = 60
+    sample_pts = [
+        (lon1 + (lon2 - lon1) * (i / n_samples), lat1 + (lat2 - lat1) * (i / n_samples))
+        for i in range(n_samples + 1)
+    ]
+
+    candidates = []
+    for feat in geojson.get("features", []):
+        geom = feat.get("geometry")
+        props = feat.get("properties") or {}
+        url = props.get("url") or ""
+        name = props.get("name") or ""
+        if not geom or not url:
+            continue
+        bb = geom_bbox(geom)
+        if not bb or bb[2] < p_min_x or bb[0] > p_max_x or bb[3] < p_min_y or bb[1] > p_max_y:
+            continue
+        covered = {idx for idx, (sx, sy) in enumerate(sample_pts) if point_in_geom(sx, sy, geom)}
+        if covered:
+            if url.startswith("s3://usgs-lidar-public/"):
+                url = url.replace("s3://usgs-lidar-public/", "https://s3-us-west-2.amazonaws.com/usgs-lidar-public/", 1)
+            candidates.append({
+                "name": name, "url": url, "year": extract_year(name),
+                "count": int(props.get("count") or 0), "covered": covered
+            })
+
+    candidates.sort(key=lambda c: (c["year"], len(c["covered"]), c["count"]), reverse=True)
+    if all_surveys:
+        return candidates
+
+    selected, uncovered = [], set(range(len(sample_pts)))
+    for c in candidates:
+        newly = c["covered"] & uncovered
+        if newly:
+            selected.append(c)
+            uncovered -= newly
+            if not uncovered:
+                break
+    return selected
+
+
+def box_intersects_corridor(bxmin, bymin, bxmax, bymax, ax, ay, ux, uy, length_m, hw_m):
+    cx, cy = (bxmin + bxmax) * 0.5, (bymin + bymax) * 0.5
+    hx, hy = (bxmax - bxmin) * 0.5, (bymax - bymin) * 0.5
+    dx, dy = cx - ax, cy - ay
+    px, py = -uy, ux
+
+    proj_along = dx * ux + dy * uy
+    proj_perp  = dx * px + dy * py
+    rad_along  = hx * abs(ux) + hy * abs(uy)
+    rad_perp   = hx * abs(px) + hy * abs(py)
+
+    if proj_along + rad_along < 0.0 or proj_along - rad_along > length_m:
+        return False
+    if abs(proj_perp) - rad_perp > hw_m:
+        return False
+    return True
+
+
+def collect_ept_tiles(ept_url, lat1, lon1, lat2, lon2, half_w_m, res_m):
+    base_url = ept_url.rsplit("/", 1)[0]
+    ept = json.loads(fetch_bytes(ept_url).decode("utf-8"))
+    if ept.get("dataType") != "laszip":
+        raise RuntimeError(f"Unsupported EPT dataType: {ept.get('dataType')}")
+
+    bounds = ept["bounds"]
+    rxmin, rymin, _, rxmax, rymax, _ = bounds
+    span = float(ept.get("span", 256))
+    is_gzip = (ept.get("hierarchyType") == "gzip")
+
+    x1, y1 = lonlat_to_3857(lon1, lat1)
+    x2, y2 = lonlat_to_3857(lon2, lat2)
+    mid_lat = (lat1 + lat2) / 2.0
+    merc_scale = 1.0 / max(0.2, math.cos(math.radians(mid_lat)))
+    hw_merc = half_w_m * merc_scale
+
+    dx, dy = x2 - x1, y2 - y1
+    length_merc = math.hypot(dx, dy)
+    ux, uy = dx / length_merc, dy / length_merc
+
+    root_width_m = (rxmax - rxmin) / merc_scale
+    d_max = 0
+    while (root_width_m / span) / (2 ** d_max) > res_m and d_max < 14:
+        d_max += 1
+
+    def load_hier(key_str):
+        ext = ".json.gz" if is_gzip else ".json"
+        raw = fetch_bytes(f"{base_url}/ept-hierarchy/{key_str}{ext}")
+        if is_gzip:
+            raw = gzip.decompress(raw)
+        return json.loads(raw.decode("utf-8"))
+
+    tiles = []
+    stack = [(0, 0, 0, 0, load_hier("0-0-0-0"))]
+    while stack:
+        d, x, y, z, hdict = stack.pop()
+        kstr = f"{d}-{x}-{y}-{z}"
+        val = hdict.get(kstr, 0)
+        if val == 0:
+            continue
+        if val == -1:
+            hdict = load_hier(kstr)
+            val = hdict.get(kstr, 0)
+            if val <= 0:
+                continue
+
+        sx = (rxmax - rxmin) / (2 ** d)
+        sy = (rymax - rymin) / (2 ** d)
+        bx0 = rxmin + x * sx
+        by0 = rymin + y * sy
+        if not box_intersects_corridor(bx0, by0, bx0 + sx, by0 + sy, x1, y1, ux, uy, length_merc, hw_merc):
+            continue
+
+        tiles.append(f"{base_url}/ept-data/{kstr}.laz")
+        if d < d_max:
+            nd = d + 1
+            nsx, nsy = sx * 0.5, sy * 0.5
+            for cx_off in (0, 1):
+                nx = 2 * x + cx_off
+                nbx0 = rxmin + nx * nsx
+                for cy_off in (0, 1):
+                    ny = 2 * y + cy_off
+                    nby0 = rymin + ny * nsy
+                    if box_intersects_corridor(nbx0, nby0, nbx0 + nsx, nby0 + nsy, x1, y1, ux, uy, length_merc, hw_merc):
+                        for cz_off in (0, 1):
+                            stack.append((nd, nx, ny, 2 * z + cz_off, hdict))
+    return tiles
+
+
+def read_laz_corridor_points(tile_url, lon1, lat1, m_per_deg_lon, m_per_deg_lat, ue, un, path_len_m, half_w_m):
+    raw = fetch_bytes(tile_url, timeout=90)
+    las = laspy.read(io.BytesIO(raw))
+
+    xs = np.asarray(las.x, dtype=np.float64)
+    ys = np.asarray(las.y, dtype=np.float64)
+    zs = np.asarray(las.z, dtype=np.float64)
+    cls = np.asarray(las.classification, dtype=np.int32)
+
+    lons = np.degrees(xs / EARTH_R_M)
+    lats = np.degrees(2.0 * np.arctan(np.exp(ys / EARTH_R_M)) - math.pi / 2.0)
+
+    pe = (lons - lon1) * m_per_deg_lon
+    pn = (lats - lat1) * m_per_deg_lat
+    d_along = pe * ue + pn * un
+    d_perp  = -pe * un + pn * ue
+
+    mask = (cls != 7) & (cls != 18) & (d_along >= 0.0) & (d_along <= path_len_m) & (np.abs(d_perp) <= half_w_m)
+    return d_along[mask], zs[mask], cls[mask]
+
+
+def append_footer_block(png_path, summary_lines):
+    convert_bin = shutil.which("convert") or "/usr/bin/convert"
+    if not summary_lines or not os.path.isfile(png_path) or not os.path.isfile(convert_bin):
+        return
+
+    footer_png = os.path.join(tempfile.gettempdir(), f"_lidar_footer_{os.getpid()}.png")
+    label_text = "\n".join(summary_lines).replace("\\", "\\\\").replace("%", "%%")
+    if label_text.startswith("@"):
+        label_text = " " + label_text
+
+    try:
+        rc1 = subprocess.run([
+            convert_bin,
+            "-background", "#F4F6F8",
+            "-fill", "#111111",
+            "-font", "DejaVu-Sans-Mono",
+            "-pointsize", "20",
+            "-gravity", "West",
+            f"label:{label_text}",
+            "-bordercolor", "#F4F6F8", "-border", "28x14",
+            "-gravity", "West", "-background", "#F4F6F8", "-extent", "2000x",
+            "-gravity", "North", "-background", "#666666", "-splice", "0x3",
+            footer_png,
+        ], check=False).returncode
+
+        if rc1 == 0 and os.path.isfile(footer_png):
+            subprocess.run([convert_bin, png_path, footer_png, "-append", png_path], check=False)
+    finally:
+        if os.path.isfile(footer_png):
+            os.remove(footer_png)
+
+
+def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None):
+    if not shutil.which("gnuplot"):
+        print("gnuplot not found; skipping --plot.")
+        return
+
+    tmpdir = tempfile.gettempdir()
+    gp_script = os.path.join(tmpdir, f"_lidar_prev_{os.getpid()}.gp")
+    has_los = args.freq and args.h1 is not None and args.h2 is not None
+    with open(tsv_path, "r", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    if not rows:
+        return
+
+    g_first = float(rows[0]["ground_ft"])
+    g_last  = float(rows[-1]["ground_ft"])
+    d_first = float(rows[0]["dist_mi"])
+    d_last  = float(rows[-1]["dist_mi"])
+
+    y_min = min(float(r["ground_ft"]) for r in rows)
+    y_max = max(float(r["dsm_ft"]) for r in rows)
+
+    fres_gp = None
+    if has_los:
+        fres_gp = os.path.join(tmpdir, f"_lidar_fres_{os.getpid()}.gp")
+        tx_ov = g_first + args.h1
+        rx_ov = g_last + args.h2
+        y_max = max(y_max, tx_ov, rx_ov)
+        with open(fres_gp, "w", encoding="utf-8") as ff:
+            for r in rows:
+                d1 = float(r["dist_mi"])
+                d2 = max(0.0, dist_mi - d1)
+                h_lin = tx_ov + (rx_ov - tx_ov) * (d1 / dist_mi)
+                bulge = 0.0 if (args.k <= 0 or math.isinf(args.k)) else (d1 * d2) / (1.5 * args.k)
+                r1 = 72.05 * math.sqrt((d1 * d2) / (args.freq * dist_mi)) if (d1 > 0 and d2 > 0) else 0.0
+                los = h_lin - bulge
+                y_max = max(y_max, los + r1)
+                ff.write(
+                    f"{d1:.6f}\t{los:.3f}\t{los - 0.6 * r1:.3f}\t{los + 0.6 * r1:.3f}"
+                    f"\t{los - r1:.3f}\t{los + r1:.3f}\n"
+                )
+
+    y_low  = y_min - 15.0
+    y_high = y_max + 20.0
+    k_lbl  = "Infinity" if (args.k <= 0 or math.isinf(args.k)) else f"{args.k:.2f}"
+
+    with open(gp_script, "w", encoding="utf-8") as gp:
+        gp.write("set term pngcairo enhanced size 2000,1500\n")
+        gp.write(f"set output '{png_path}'\n")
+        gp.write("set clip\nset border 7\n")
+        gp.write(f"set xrange [0:{dist_mi:.6f}]\n")
+        gp.write(f"set yrange [{y_low:.2f}:{y_high:.2f}]\n")
+        gp.write("set tics out\nset tics scale 2, 1\nset mxtics 10\nset mytics 10\n")
+        gp.write("set grid back xtics ytics mxtics mytics\n")
+        gp.write("set key below enhanced font 'Helvetica,16'\n")
+        gp.write(f'set title "{{/:Bold USGS 3DEP Airborne LiDAR Corridor Profile ({args.tx_name} to {args.rx_name})}}\\n({dist_mi:.2f} mi / width {args.width:.0f} m / res {args.res:.1f} m)" font "Helvetica,24"\n')
+        gp.write(f'set xlabel "Distance Between {{/:Bold {args.tx_name}}} and {{/:Bold {args.rx_name}}} ({dist_mi:.2f} miles)\\n" font "Helvetica,20"\n')
+        gp.write("set ylabel 'Elevation - Above Mean Sea Level (feet)' font 'Helvetica,20'\n")
+        gp.write("set timestamp '%d-%b-%Y %H:%M CST' bottom font 'Helvetica'\n")
+        gp.write("set style fill solid 0.90 noborder\n")
+
+        if has_los:
+            gp.write(f"set arrow from {d_first:.6f},{g_first:.2f} to {d_first:.6f},{g_first + args.h1:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            gp.write(f"set arrow from {d_last:.6f},{g_last:.2f} to {d_last:.6f},{g_last + args.h2:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+
+        cmd = (
+            f"plot '{tsv_path}' using 1:3 title 'Trees / Above-Ground Clutter (DSM)' with filledcurves x1 lc rgb '#2E8B57', "
+            #f"'{tsv_path}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#B22222', "
+            f"'{tsv_path}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#36454F', "
+            f"'{tsv_path}' using 1:2 title 'Bare Earth Ground (Class 2)' with filledcurves x1 lc rgb '#8B5A2B', "
+            f"'{tsv_path}' using 1:3 title 'DSM Max Surface' with lines lw 1.2 lc rgb '#1A331A'"
+        )
+        if has_los and fres_gp:
+            cmd += (
+                f", '{fres_gp}' using 1:2 title 'LOS Beam (K={k_lbl})' with lines lw 2.2 lc rgb 'blue', "
+                f"'{fres_gp}' using 1:3 title '60% First Fresnel Zone' with lines lw 2.0 lc rgb 'red', "
+                f"'{fres_gp}' using 1:3:4 title '60% First Fresnel Zone' with filledcurves fs transparent solid 0.15 lc rgb 'red', "
+                f"'{fres_gp}' using 1:4 notitle with lines lw 2.0 lc rgb 'red', "
+                f"'{fres_gp}' using 1:5 title '100% First Fresnel Zone' with lines lw 1.8 lc rgb '#00CC00', "
+                f"'{fres_gp}' using 1:6 notitle with lines lw 1.8 lc rgb '#00CC00'"
+            )
+        gp.write(cmd + "\n")
+
+    subprocess.run(["gnuplot", gp_script], check=False)
+    for tmpf in (gp_script, fres_gp):
+        if tmpf and os.path.isfile(tmpf):
+            os.remove(tmpf)
+
+    if summary_lines:
+        append_footer_block(png_path, summary_lines)
+
+    print(f"Saved preview plot: {png_path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Extract USGS 3DEP LiDAR buildings/trees along a microwave path (laspy).")
+    ap.add_argument("--lat1", type=float, required=True)
+    ap.add_argument("--lon1", type=float, required=True)
+    ap.add_argument("--lat2", type=float, required=True)
+    ap.add_argument("--lon2", type=float, required=True)
+    ap.add_argument("--tx-name", default="TX")
+    ap.add_argument("--rx-name", default="RX")
+    ap.add_argument("--width", type=float, default=30.0)
+    ap.add_argument("--res", type=float, default=2.0)
+    ap.add_argument("--step", type=float, default=10.0)
+    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--cache", default=DEFAULT_CACHE)
+    ap.add_argument("--all-surveys", action="store_true")
+    ap.add_argument("--refresh-index", action="store_true")
+    ap.add_argument("--h1", type=float, default=None)
+    ap.add_argument("--h2", type=float, default=None)
+    ap.add_argument("--freq", type=float, default=None)
+    ap.add_argument("--k", type=parse_k_factor, default=1.333, help="Effective Earth radius K-factor: float (1.333), fraction (4/3, 2/3), or Infinity/0 (default: 1.333)")
+    ap.add_argument("--out", default="lidar_profile.tsv")
+    ap.add_argument("--out-plot", default="lidar_preview.png")
+    ap.add_argument("--plot", action="store_true")
+    args = ap.parse_args()
+
+    t_start = time.time()
+    mid_lat_rad = math.radians((args.lat1 + args.lat2) / 2.0)
+    m_per_deg_lat = 111132.92 - 559.82 * math.cos(2.0 * mid_lat_rad) + 1.175 * math.cos(4.0 * mid_lat_rad)
+    m_per_deg_lon = 111412.84 * math.cos(mid_lat_rad) - 93.5 * math.cos(3.0 * mid_lat_rad)
+
+    path_east_m  = (args.lon2 - args.lon1) * m_per_deg_lon
+    path_north_m = (args.lat2 - args.lat1) * m_per_deg_lat
+    path_len_m   = math.hypot(path_east_m, path_north_m)
+    if path_len_m < 1.0:
+        sys.exit("Error: TX and RX points are too close.")
+
+    dist_mi = path_len_m / 1609.344
+    dist_km = path_len_m / 1000.0
+    ue, un = path_east_m / path_len_m, path_north_m / path_len_m
+    half_w = args.width / 2.0
+
+    summary_lines = []
+    path_line = f"Path: ({args.lat1:.6f}, {args.lon1:.6f}) -> ({args.lat2:.6f}, {args.lon2:.6f}) | {dist_mi:.2f} mi ({dist_km:.2f} km)"
+    print(path_line)
+    summary_lines.append(path_line)
+
+    geojson = load_resources_geojson(args.cache, refresh=args.refresh_index)
+    datasets = find_matching_datasets(geojson, args.lat1, args.lon1, args.lat2, args.lon2, all_surveys=args.all_surveys)
+    if not datasets:
+        sys.exit("No USGS 3DEP EPT LiDAR datasets found covering this path.")
+
+    tile_urls = []
+    for ds in datasets:
+        ds_line = f"  - {ds['name']} (year={ds['year'] or 'N/A'}) -> {ds['url']}"
+        print(ds_line)
+        summary_lines.append(ds_line)
+        tile_urls.extend(collect_ept_tiles(ds["url"], args.lat1, args.lon1, args.lat2, args.lon2, half_w, args.res))
+
+    stream_line = f"Streaming {len(tile_urls)} EPT .laz tile(s) (width={args.width:.1f}m, res~={args.res:.1f}m) ..."
+    print(stream_line)
+
+    n_bins = max(2, int(math.ceil(path_len_m / args.step)))
+    bins = [{"gnd": [], "all": [], "bldg": [], "veg": [], "bridge": []} for _ in range(n_bins)]
+    total_pts = 0
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futs = [
+            pool.submit(read_laz_corridor_points, u, args.lon1, args.lat1, m_per_deg_lon, m_per_deg_lat, ue, un, path_len_m, half_w)
+            for u in tile_urls
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            d_arr, z_arr, c_arr = fut.result()
+            total_pts += len(d_arr)
+            b_idxs = np.minimum(n_bins - 1, (d_arr / args.step).astype(np.int32))
+            for bidx, z_m, c_val in zip(b_idxs.tolist(), z_arr.tolist(), c_arr.tolist()):
+                b = bins[bidx]
+                b["all"].append(z_m)
+                if c_val == 2:
+                    b["gnd"].append(z_m)
+                elif c_val == 6:
+                    b["bldg"].append(z_m)
+                elif c_val in (3, 4, 5):
+                    b["veg"].append(z_m)
+                elif c_val == 17:
+                    b["bridge"].append(z_m)
+
+    elapsed = time.time() - t_start
+    proc_line = f"Processed {total_pts:,} corridor points in {elapsed:.1f}s ({len(tile_urls)} EPT .laz tiles, width={args.width:.1f}m, res~={args.res:.1f}m)."
+    print(proc_line)
+    summary_lines.append(proc_line)
+
+    ground_arr = [statistics.median(b["gnd"]) if b["gnd"] else None for b in bins]
+    valid_idx = [i for i, v in enumerate(ground_arr) if v is not None]
+    if valid_idx:
+        for i in range(n_bins):
+            if ground_arr[i] is not None:
+                continue
+            prev_i = max((j for j in valid_idx if j < i), default=None)
+            next_i = min((j for j in valid_idx if j > i), default=None)
+            if prev_i is not None and next_i is not None:
+                ground_arr[i] = ground_arr[prev_i] + ((i - prev_i) / (next_i - prev_i)) * (ground_arr[next_i] - ground_arr[prev_i])
+            elif prev_i is not None:
+                ground_arr[i] = ground_arr[prev_i]
+            else:
+                ground_arr[i] = ground_arr[next_i]
+    else:
+        for i, b in enumerate(bins):
+            ground_arr[i] = min(b["all"]) if b["all"] else None
+
+    M_TO_FT = 3.2808399
+    rows_out = []
+    tallest_bldg = (0.0, 0.0)
+    tallest_veg  = (0.0, 0.0)
+    tallest_any  = (0.0, 0.0, "")
+
+    for i, b in enumerate(bins):
+        if not b["all"] or ground_arr[i] is None:
+            continue
+        d1_mi = min(dist_mi, ((i + 0.5) * args.step) / 1609.344)
+        g_m    = ground_arr[i]
+        dsm_m  = max(g_m, max(b["all"]))
+        bldg_m = max(g_m, max(b["bldg"]))   if b["bldg"]   else g_m
+        veg_m  = max(g_m, max(b["veg"]))    if b["veg"]    else g_m
+        brg_m  = max(g_m, max(b["bridge"])) if b["bridge"] else g_m
+
+        g_ft, dsm_ft, bldg_ft, veg_ft = g_m * M_TO_FT, dsm_m * M_TO_FT, bldg_m * M_TO_FT, veg_m * M_TO_FT
+        hag_ft = max(0.0, dsm_ft - g_ft)
+        bldg_hag, veg_hag, brg_hag = max(0.0, bldg_ft - g_ft), max(0.0, veg_ft - g_ft), max(0.0, (brg_m - g_m) * M_TO_FT)
+
+        if hag_ft < 3.0:
+            feat = "Ground"
+        elif brg_hag >= max(bldg_hag, veg_hag) and brg_hag >= 3.0:
+            feat = "Bridge"
+        elif bldg_hag >= veg_hag and bldg_hag >= 3.0:
+            feat = "Building"
+        elif veg_hag >= 3.0:
+            feat = "Trees"
+        else:
+            feat = "Trees/Unclass"
+
+        if bldg_hag > tallest_bldg[0]: tallest_bldg = (bldg_hag, d1_mi)
+        if veg_hag  > tallest_veg[0]:  tallest_veg  = (veg_hag,  d1_mi)
+        if hag_ft   > tallest_any[0]:  tallest_any  = (hag_ft,   d1_mi, feat)
+        rows_out.append((d1_mi, g_ft, dsm_ft, bldg_ft, veg_ft, hag_ft, feat, len(b["all"])))
+
+    if not rows_out:
+        sys.exit("No valid points landed inside the corridor.")
+
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write("dist_mi\tground_ft\tdsm_ft\tbldg_ft\tveg_ft\thag_ft\tfeature\tpts\n")
+        for r in rows_out:
+            f.write(f"{r[0]:.6f}\t{r[1]:.2f}\t{r[2]:.2f}\t{r[3]:.2f}\t{r[4]:.2f}\t{r[5]:.2f}\t{r[6]}\t{r[7]}\n")
+
+    print(f"\nWrote {len(rows_out)} profile bins to: {args.out}")
+
+    bldg_line = f"Tallest Building (Class 6) : {tallest_bldg[0]:.1f} ft AGL at {tallest_bldg[1]:.2f} mi"
+    print(bldg_line)
+    summary_lines.append(bldg_line)
+
+    if tallest_veg[0] > 0:
+        veg_line = f"Tallest Trees (Class 3-5)  : {tallest_veg[0]:.1f} ft AGL at {tallest_veg[1]:.2f} mi"
+        print(veg_line)
+        summary_lines.append(veg_line)
+
+    clut_line = f"Max Clutter HAG (All DSM)  : {tallest_any[0]:.1f} ft AGL ({tallest_any[2]}) at {tallest_any[1]:.2f} mi"
+    print(clut_line)
+    summary_lines.append(clut_line)
+
+    if args.freq and args.h1 is not None and args.h2 is not None:
+        tx_ov_ft = rows_out[0][1] + args.h1
+        rx_ov_ft = rows_out[-1][1] + args.h2
+        min_fres_pct, min_fres_info = 9999.0, None
+        for d1_mi, g_ft, dsm_ft, _, _, hag_ft, feat, _ in rows_out:
+            d2_mi = dist_mi - d1_mi
+            if d1_mi <= 0.02 or d2_mi <= 0.02:
+                continue
+            h_lin = tx_ov_ft + (rx_ov_ft - tx_ov_ft) * (d1_mi / dist_mi)
+            bulge = 0.0 if (args.k <= 0 or math.isinf(args.k)) else (d1_mi * d2_mi) / (1.5 * args.k)
+            r1_ft = 72.05 * math.sqrt((d1_mi * d2_mi) / (args.freq * dist_mi))
+            if r1_ft > 0:
+                pct = (((h_lin - bulge) - dsm_ft) / r1_ft) * 100.0
+                if pct < min_fres_pct:
+                    min_fres_pct = pct
+                    min_fres_info = (d1_mi, pct, dsm_ft, g_ft, hag_ft, feat)
+        if min_fres_info:
+            d1_m, pct, dsm_ft, g_ft, hag_ft, feat = min_fres_info
+            status = "PASS (>= 60%)" if pct >= 60.0 else "OBSTRUCTED (< 60%)"
+            fres_line = (
+                f"Worst LiDAR Fresnel (K={'Infinity' if (args.k <= 0 or math.isinf(args.k)) else f'{args.k:.2f}'}) : {pct:.1f}% at {d1_m:.2f} mi "
+                f"({status}) -> {feat} {hag_ft:.1f} ft AGL (DSM {dsm_ft:.1f} ft / Gnd {g_ft:.1f} ft)"
+            )
+            print(fres_line)
+            summary_lines.append(fres_line)
+
+    if args.plot:
+        make_gnuplot_preview(args.out, args.out_plot, args, dist_mi, summary_lines=summary_lines)
+
+
+if __name__ == "__main__":
+    main()
