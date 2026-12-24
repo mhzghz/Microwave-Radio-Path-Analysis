@@ -8,6 +8,7 @@ import argparse
 import concurrent.futures
 import csv
 import gzip
+import http.client
 import io
 import json
 import math
@@ -18,7 +19,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import urllib.request
 
 import laspy
@@ -28,6 +31,8 @@ RESOURCES_URL = "https://raw.githubusercontent.com/hobuinc/usgs-lidar/master/bou
 DEFAULT_CACHE = "/var/cache/usgs-lidar/usgs_lidar_resources.geojson"
 CACHE_MAX_AGE = 30 * 86400
 EARTH_R_M     = 6378137.0
+
+_tls = threading.local()
 
 
 def parse_k_factor(val):
@@ -51,6 +56,35 @@ def lonlat_to_3857(lon, lat):
 
 
 def fetch_bytes(url, timeout=60):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https":
+        conns = getattr(_tls, "conns", None)
+        if conns is None:
+            conns = _tls.conns = {}
+        path_q = parts.path + (f"?{parts.query}" if parts.query else "")
+        for attempt in range(2):
+            conn = conns.get(parts.netloc)
+            if conn is None:
+                conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+                conns[parts.netloc] = conn
+            try:
+                conn.request("GET", path_q, headers={"User-Agent": "GBPPR-PathAnalysis-LiDAR/1.0"})
+                resp = conn.getresponse()
+                data = resp.read()
+                if resp.status == 200:
+                    return data
+                if resp.status in (301, 302, 307, 308):
+                    break
+                raise RuntimeError(f"HTTP {resp.status} for {url}")
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conns.pop(parts.netloc, None)
+                if attempt == 1:
+                    break
+
     req = urllib.request.Request(url, headers={"User-Agent": "GBPPR-PathAnalysis-LiDAR/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
@@ -272,6 +306,137 @@ def read_laz_corridor_points(tile_url, lon1, lat1, m_per_deg_lon, m_per_deg_lat,
     return d_along[mask], zs[mask], cls[mask]
 
 
+def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, force_refl_mi=None):
+    if len(rows_out) < 4 or dist_mi <= 0:
+        return None, None
+
+    tx_ov = rows_out[0][1] + h1_ft
+    rx_ov = rows_out[-1][1] + h2_ft
+    k_ref = k_eval if (k_eval > 0 and not math.isinf(k_eval)) else 1.333
+    k_min = min(0.667, k_ref)
+    k_max = max(1.333, min(4.0, k_ref))
+
+    rho_map = {
+        "Ground":        0.70,
+        "Building":      0.40,
+        "Bridge":        0.40,
+        "Trees":         0.08,
+        "Trees/Unclass": 0.10,
+        "Unclassified":  0.20,
+    }
+
+    # Downsample blockage check points (~250 bins) for speed
+    if len(rows_out) > 250:
+        bsize = len(rows_out) / 250.0
+        blk = []
+        for b in range(250):
+            i0 = int(b * bsize)
+            i1 = min(len(rows_out) - 1, int((b + 1) * bsize) - 1)
+            seg = rows_out[i0:i1 + 1]
+            best_g = max(seg, key=lambda r: r[1])
+            best_d = max(seg, key=lambda r: r[2])
+            blk.append((best_g[0], best_g[1], best_d[2]))
+    else:
+        blk = [(r[0], r[1], r[2]) for r in rows_out]
+
+    worst_fade, strongest_rho, fallback = None, None, None
+
+    for r in rows_out:
+        d1, zi, dsm_ft, _, _, hag_ft, feat, _ = r
+        d2 = dist_mi - d1
+        if d1 < 0.05 or d2 < 0.05:
+            continue
+
+        if force_refl_mi is not None:
+            k_spec = k_ref
+        else:
+            denom = 1.5 * (d2 * (tx_ov - zi) - d1 * (rx_ov - zi))
+            numer = d1 * d2 * (d1 - d2)
+            if abs(denom) < 1e-6:
+                if abs(numer) >= 1e-3:
+                    continue
+                k_spec = max(k_min, min(k_max, k_ref))
+            else:
+                k_spec = numer / denom
+                if k_spec < k_min or k_spec > k_max:
+                    continue
+
+        h1_t = (tx_ov - zi) - (d1 ** 2) / (1.5 * k_spec)
+        h2_t = (rx_ov - zi) - (d2 ** 2) / (1.5 * k_spec)
+        if h1_t <= 0 or h2_t <= 0:
+            if force_refl_mi is None:
+                continue
+
+        zi_c = zi + (d1 * d2) / (1.5 * k_spec)
+        dir_h = tx_ov + (rx_ov - tx_ov) * (d1 / dist_mi)
+        ci = dir_h - zi_c
+        if ci <= 0 and force_refl_mi is None:
+            continue
+
+        g_leg1_min, g_leg2_min = 999999.0, 999999.0
+        d_leg1_min, d_leg2_min = 999999.0, 999999.0
+
+        for xj, zj_g, zj_d in blk:
+            if abs(xj - d1) < 0.03 or xj < 0.03 or (dist_mi - xj) < 0.03:
+                continue
+            bulge_j = (xj * (dist_mi - xj)) / (1.5 * k_spec)
+            zg_c = zj_g + bulge_j
+            zd_c = zj_d + bulge_j
+            if xj < d1:
+                ray_h = tx_ov + (zi_c - tx_ov) * (xj / d1)
+                g_leg1_min = min(g_leg1_min, ray_h - zg_c)
+                d_leg1_min = min(d_leg1_min, ray_h - zd_c)
+            else:
+                ray_h = zi_c + (rx_ov - zi_c) * ((xj - d1) / d2)
+                g_leg2_min = min(g_leg2_min, ray_h - zg_c)
+                d_leg2_min = min(d_leg2_min, ray_h - zd_c)
+
+        r1_ft = 72.05 * math.sqrt((d1 * d2) / (frq_ghz * dist_mi))
+        n_fres = ((ci / r1_ft) ** 2) if (r1_ft > 0 and ci > 0) else 0.0
+        rho0 = rho_map.get(feat, 0.25)
+        phi = n_fres * math.pi + math.pi
+        amp = math.sqrt(((1.0 + rho0 * math.cos(phi)) ** 2) + ((rho0 * math.sin(phi)) ** 2))
+        fade_db = 20.0 * math.log10(amp) if amp > 0 else -99.9
+
+        cand = {
+            "d1": d1, "d2": d2, "zi": zi, "k_spec": k_spec, "n_fres": n_fres,
+            "rho0": rho0, "fade_db": fade_db, "feat": feat, "hag_ft": hag_ft,
+            "g_leg1_clr": g_leg1_min > 0, "g_leg1_min": g_leg1_min,
+            "g_leg2_clr": g_leg2_min > 0, "g_leg2_min": g_leg2_min,
+            "d_leg1_clr": d_leg1_min > 0, "d_leg1_min": d_leg1_min,
+            "d_leg2_clr": d_leg2_min > 0, "d_leg2_min": d_leg2_min,
+        }
+
+        if force_refl_mi is not None:
+            if fallback is None or abs(d1 - force_refl_mi) < abs(fallback["d1"] - force_refl_mi):
+                fallback = cand
+            continue
+
+        if not (cand["g_leg1_clr"] and cand["g_leg2_clr"]):
+            if fallback is None or abs(k_spec - k_ref) < abs(fallback["k_spec"] - k_ref):
+                fallback = cand
+            continue
+
+        if worst_fade is None or fade_db < worst_fade["fade_db"]:
+            worst_fade = cand
+        if strongest_rho is None or rho0 > strongest_rho["rho0"]:
+            strongest_rho = cand
+
+    if force_refl_mi is not None:
+        return fallback, None
+
+    best = worst_fade if (worst_fade and worst_fade["fade_db"] < -0.5) else strongest_rho
+    return best, fallback
+
+
+def fmt_los_leg(label, is_clr, min_ft):
+    if min_ft >= 999998.0:
+        return f"{label}: CLEAR"
+    if is_clr:
+        return f"{label}: CLEAR (+{min_ft:.1f} ft)"
+    return f"{label}: BLOCKED ({min_ft:.1f} ft)"
+
+
 def append_footer_block(png_path, summary_lines):
     convert_bin = shutil.which("convert") or "/usr/bin/convert"
     if not summary_lines or not os.path.isfile(png_path) or not os.path.isfile(convert_bin):
@@ -304,7 +469,37 @@ def append_footer_block(png_path, summary_lines):
             os.remove(footer_png)
 
 
-def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None):
+def calc_azimuths_deg(lat1, lon1, lat2, lon2):
+    if abs(lat1 - lat2) < 1e-9 and abs(lon1 - lon2) < 1e-9:
+        return 0.0, 180.0
+    la1, lo1 = math.radians(lat1), math.radians(lon1)
+    la2, lo2 = math.radians(lat2), math.radians(lon2)
+    cosd = max(-1.0, min(1.0, math.sin(la2) * math.sin(la1) + math.cos(la1) * math.cos(la2) * math.cos(lo1 - lo2)))
+    d = math.acos(cosd)
+    if d == 0.0:
+        return 0.0, 180.0
+    cosb = max(-1.0, min(1.0, (math.sin(la2) - math.sin(la1) * math.cos(d)) / (math.cos(la1) * math.sin(d))))
+    az_sp = math.degrees(math.acos(cosb))
+    if math.sin(lo2 - lo1) < 0:
+        az_sp = 360.0 - az_sp
+    cosb_lp = max(-1.0, min(1.0, (math.sin(la1) - math.sin(la2) * math.cos(d)) / (math.cos(la2) * math.sin(d))))
+    az_lp = math.degrees(math.acos(cosb_lp))
+    if math.sin(lo1 - lo2) < 0:
+        az_lp = 360.0 - az_lp
+    return az_sp, az_lp
+
+
+def fmt_dms_gp(deg_val, pos_hem, neg_hem):
+    hem = pos_hem if deg_val >= 0 else neg_hem
+    a = abs(deg_val)
+    d = int(a)
+    m_f = (a - d) * 60.0
+    m = int(m_f)
+    s = (m_f - m) * 60.0
+    return f"{d:03d}\\U+00B0 {m:02d}\\U+0027 {s:05.2f}\" {hem}"
+
+
+def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, refl_best=None, refl_blocked=False):
     if not shutil.which("gnuplot"):
         print("gnuplot not found; skipping --plot.")
         return
@@ -325,7 +520,7 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None):
     y_min = min(float(r["ground_ft"]) for r in rows)
     y_max = max(float(r["dsm_ft"]) for r in rows)
 
-    fres_gp = None
+    fres_gp, refl_gp, refl_pt_gp = None, None, None
     if has_los:
         fres_gp = os.path.join(tmpdir, f"_lidar_fres_{os.getpid()}.gp")
         tx_ov = g_first + args.h1
@@ -345,32 +540,140 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None):
                     f"\t{los - r1:.3f}\t{los + r1:.3f}\n"
                 )
 
+        if refl_best is not None:
+            refl_gp    = os.path.join(tmpdir, f"_lidar_refl_{os.getpid()}.gp")
+            refl_pt_gp = os.path.join(tmpdir, f"_lidar_rpt_{os.getpid()}.gp")
+            rd1 = refl_best["d1"]
+            rd2 = refl_best["d2"]
+            rzi = refl_best["zi"]
+            k_p = args.k
+            r_bulge = 0.0 if (k_p <= 0 or math.isinf(k_p)) else (rd1 * rd2) / (1.5 * k_p)
+            zi_c = rzi + r_bulge
+
+            with open(refl_gp, "w", encoding="utf-8") as rf:
+                pts_r = sorted({0.0, rd1, dist_mi} | {float(r["dist_mi"]) for r in rows})
+                for x in pts_r:
+                    d2x = max(0.0, dist_mi - x)
+                    bx = 0.0 if (k_p <= 0 or math.isinf(k_p)) else (x * d2x) / (1.5 * k_p)
+                    if x <= rd1:
+                        ry = tx_ov + (zi_c - tx_ov) * (x / rd1) - bx
+                    else:
+                        ry = zi_c + (rx_ov - zi_c) * ((x - rd1) / rd2) - bx
+                    rf.write(f"{x:.6f}\t{ry:.3f}\n")
+            with open(refl_pt_gp, "w", encoding="utf-8") as rpf:
+                rpf.write(f"{rd1:.6f}\t{rzi:.3f}\n")
+
     y_low  = y_min - 15.0
-    y_high = y_max + 20.0
+    y_high = y_max + 28.0
     k_lbl  = "Infinity" if (args.k <= 0 or math.isinf(args.k)) else f"{args.k:.2f}"
 
+    az_tx_calc, az_rx_calc = calc_azimuths_deg(args.lat1, args.lon1, args.lat2, args.lon2)
+    az_tx = args.az_tx if args.az_tx is not None else az_tx_calc
+    az_rx = args.az_rx if args.az_rx is not None else az_rx_calc
+    if args.az_mn_tx is not None and args.az_mn_rx is not None:
+        az_str = f"{az_tx:.2f}\\U+00B0 TN / {args.az_mn_tx:.2f}\\U+00B0 MN  ({az_rx:.2f}\\U+00B0 TN / {args.az_mn_rx:.2f}\\U+00B0 MN)"
+    else:
+        az_str = f"{az_tx:.2f}\\U+00B0 TN  ({az_rx:.2f}\\U+00B0 TN)"
+
+    freq_str = f"{args.freq * 1000.0:.4f} MHz" if args.freq else "N/A"
+    lat1_gp = fmt_dms_gp(args.lat1, "N", "S")
+    lon1_gp = fmt_dms_gp(args.lon1, "E", "W")
+    lat2_gp = fmt_dms_gp(args.lat2, "N", "S")
+    lon2_gp = fmt_dms_gp(args.lon2, "E", "W")
+    h1_lbl  = f"{args.h1:.2f} ft" if args.h1 is not None else "N/A"
+    h2_lbl  = f"{args.h2:.2f} ft" if args.h2 is not None else "N/A"
+
     with open(gp_script, "w", encoding="utf-8") as gp:
-        gp.write("set term pngcairo enhanced size 2000,1500\n")
+        gp.write("set encoding utf8\n")
+        gp.write("set term pngcairo enhanced size 2000,1600\n")
         gp.write(f"set output '{png_path}'\n")
         gp.write("set clip\nset border 7\n")
+        gp.write("set lmargin 16\nset rmargin 11\n")
         gp.write(f"set xrange [0:{dist_mi:.6f}]\n")
         gp.write(f"set yrange [{y_low:.2f}:{y_high:.2f}]\n")
         gp.write("set tics out\nset tics scale 2, 1\nset mxtics 10\nset mytics 10\n")
         gp.write("set grid back xtics ytics mxtics mytics\n")
         gp.write("set key below enhanced font 'Helvetica,16'\n")
-        gp.write(f'set title "{{/:Bold USGS 3DEP Airborne LiDAR Corridor Profile ({args.tx_name} to {args.rx_name})}}\\n({dist_mi:.2f} mi / width {args.width:.0f} m / res {args.res:.1f} m)" font "Helvetica,24"\n')
+        gp.write(f'set title "{{/:Bold USGS 3DEP Airborne LiDAR Corridor Profile ({args.tx_name} to {args.rx_name})}}\\n({dist_mi:.2f} mi / width {args.width:.0f} m / res {args.res:.1f} m)\\n " font "Helvetica,26"\n')
         gp.write(f'set xlabel "Distance Between {{/:Bold {args.tx_name}}} and {{/:Bold {args.rx_name}}} ({dist_mi:.2f} miles)\\n" font "Helvetica,20"\n')
-        gp.write("set ylabel 'Elevation - Above Mean Sea Level (feet)' font 'Helvetica,20'\n")
+        gp.write(f'set x2label "{{/:Bold Frequency: }} {freq_str}      {{/:Bold Azimuth: }} {az_str}" font "Helvetica,18" tc rgb "blue"\n')
+        gp.write("set ylabel 'Elevation - Above Mean Sea Level (feet)' font 'Helvetica,20' offset -4.5,0\n")
         gp.write("set timestamp '%d-%b-%Y %H:%M CST' bottom font 'Helvetica'\n")
         gp.write("set style fill solid 0.90 noborder\n")
 
+        gp.write(f"set label '{{/:Bold Lat: }} {lat1_gp}' left at 0,graph 1.095 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Lon: }} {lon1_gp}' left at 0,graph 1.070 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Gnd Elv: }} {g_first:.2f} ft' left at 0,graph 1.045 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Ant Hgt: }} {h1_lbl}' left at 0,graph 1.020 font 'Helvetica,13' tc rgb 'blue'\n")
+
+        gp.write(f"set label '{{/:Bold Lat: }} {lat2_gp}' right at {dist_mi:.6f},graph 1.095 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Lon: }} {lon2_gp}' right at {dist_mi:.6f},graph 1.070 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Gnd Elv: }} {g_last:.2f} ft' right at {dist_mi:.6f},graph 1.045 font 'Helvetica,13' tc rgb 'blue'\n")
+        gp.write(f"set label '{{/:Bold Ant Hgt: }} {h2_lbl}' right at {dist_mi:.6f},graph 1.020 font 'Helvetica,13' tc rgb 'blue'\n")
+
         if has_los:
-            gp.write(f"set arrow from {d_first:.6f},{g_first:.2f} to {d_first:.6f},{g_first + args.h1:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
-            gp.write(f"set arrow from {d_last:.6f},{g_last:.2f} to {d_last:.6f},{g_last + args.h2:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            tx_ov_a = g_first + args.h1
+            rx_ov_a = g_last + args.h2
+            gp.write(f"set arrow from {d_first:.6f},{g_first:.2f} to {d_first:.6f},{tx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            gp.write(f"set arrow from {d_last:.6f},{g_last:.2f} to {d_last:.6f},{rx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            gp.write(f"set label '{tx_ov_a:.2f}' center rotate by 90 front at graph 0, first {tx_ov_a:.2f} offset -5.8,0 font 'Helvetica,13' tc rgb 'gray30'\n")
+            gp.write(f"set label '{rx_ov_a:.2f}' center rotate by 90 front at graph 1, first {rx_ov_a:.2f} offset 2.0,0 font 'Helvetica,13' tc rgb 'gray30'\n")
+
+        # Turkey perched on the highest tree (AGL)
+        tree_rows = [r for r in rows if r.get("feature") in ("Trees", "Trees/Unclass")]
+        if tree_rows:
+            tallest_tree = max(tree_rows, key=lambda r: float(r["hag_ft"]))
+            tx_t = float(tallest_tree["dist_mi"])
+            ty_t = float(tallest_tree["dsm_ft"])
+            gp.write(f"set label '\\U+1F983' at {tx_t:.6f},{ty_t:.2f} center front offset 0,0.6 font ',30'\n")
+
+        # Eagle flying in an open area with maximum sky clearance
+        best_eagle = None
+        for r in rows:
+            d1 = float(r["dist_mi"])
+            if d1 < dist_mi * 0.12 or d1 > dist_mi * 0.88:
+                continue
+            dsm_v = float(r["dsm_ft"])
+            hag_v = float(r["hag_ft"])
+            sky_floor = dsm_v
+            if has_los:
+                d2 = max(0.0, dist_mi - d1)
+                h_lin = (g_first + args.h1) + ((g_last + args.h2) - (g_first + args.h1)) * (d1 / dist_mi)
+                bulge = 0.0 if (args.k <= 0 or math.isinf(args.k)) else (d1 * d2) / (1.5 * args.k)
+                r1 = 72.05 * math.sqrt((d1 * d2) / (args.freq * dist_mi)) if (d1 > 0 and d2 > 0) else 0.0
+                sky_floor = max(sky_floor, (h_lin - bulge) + r1)
+            gap = y_high - sky_floor
+            score = (1 if hag_v < 5.0 else 0, gap)
+            if best_eagle is None or score > best_eagle[0]:
+                ey = sky_floor + 0.50 * max(0.0, gap)
+                ey = min(ey, y_high - 6.0)
+                best_eagle = (score, d1, ey)
+        if best_eagle:
+            gp.write(f"set label '\\U+1F985' at {best_eagle[1]:.6f},{best_eagle[2]:.2f} center front font ',30'\n")
+
+        # Duck on water if ASPRS Class 9 water was detected
+        water_runs, cur_run = [], []
+        for r in rows:
+            if r.get("feature") == "Water":
+                cur_run.append(r)
+            elif cur_run:
+                water_runs.append(cur_run)
+                cur_run = []
+        if cur_run:
+            water_runs.append(cur_run)
+        if water_runs:
+            widest = max(water_runs, key=len)
+            mid_r  = widest[len(widest) // 2]
+            gp.write(f"set label '\\U+1F986' at {float(mid_r['dist_mi']):.6f},{float(mid_r['ground_ft']):.2f} center front offset 0,0.4 font ',30'\n")
+            if refl_best is not None:
+                rd1 = refl_best["d1"]
+                rzi = refl_best["zi"]
+                rlbl = f"Blocked Refl. {rd1:.2f} mi" if refl_blocked else f"Refl. {rd1:.2f} mi"
+                gp.write(f"set arrow from {rd1:.6f},{y_low + 2.0:.2f} to {rd1:.6f},{rzi:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#FF6600'\n")
+                gp.write(f"set label '{rlbl}' center front at {rd1:.6f},{y_low + 2.0:.2f} tc rgb 'black' offset 0,1.2\n")
 
         cmd = (
             f"plot '{tsv_path}' using 1:3 title 'Trees / Above-Ground Clutter (DSM)' with filledcurves x1 lc rgb '#2E8B57', "
-            #f"'{tsv_path}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#B22222', "
             f"'{tsv_path}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#36454F', "
             f"'{tsv_path}' using 1:2 title 'Bare Earth Ground (Class 2)' with filledcurves x1 lc rgb '#8B5A2B', "
             f"'{tsv_path}' using 1:3 title 'DSM Max Surface' with lines lw 1.2 lc rgb '#1A331A'"
@@ -378,16 +681,29 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None):
         if has_los and fres_gp:
             cmd += (
                 f", '{fres_gp}' using 1:2 title 'LOS Beam (K={k_lbl})' with lines lw 2.2 lc rgb 'blue', "
-                f"'{fres_gp}' using 1:3 title '60% First Fresnel Zone' with lines lw 2.0 lc rgb 'red', "
+                f"'{fres_gp}' using 1:3 notitle with lines lw 2.0 lc rgb 'red', "
                 f"'{fres_gp}' using 1:3:4 title '60% First Fresnel Zone' with filledcurves fs transparent solid 0.15 lc rgb 'red', "
                 f"'{fres_gp}' using 1:4 notitle with lines lw 2.0 lc rgb 'red', "
                 f"'{fres_gp}' using 1:5 title '100% First Fresnel Zone' with lines lw 1.8 lc rgb '#00CC00', "
                 f"'{fres_gp}' using 1:6 notitle with lines lw 1.8 lc rgb '#00CC00'"
             )
+            if refl_gp and refl_pt_gp:
+                if refl_blocked:
+                    rtitle = f"Blocked Refl. Candidate ({refl_best['d1']:.2f} mi, K={refl_best['k_spec']:.2f})"
+                    cmd += (
+                        f", '{refl_gp}' using 1:2 title '{rtitle}' with lines lw 2.2 lc rgb '#CC5500' dashtype 3, "
+                        f"'{refl_pt_gp}' using 1:2 notitle with points pt 6 ps 2.0 lw 2 lc rgb '#CC5500'"
+                    )
+                else:
+                    rtitle = f"Reflected Path ({refl_best['d1']:.2f} mi, K={refl_best['k_spec']:.2f}, N={refl_best['n_fres']:.1f}, {refl_best['fade_db']:+.1f} dB)"
+                    cmd += (
+                        f", '{refl_gp}' using 1:2 title '{rtitle}' with lines lw 3.0 lc rgb 'black' dashtype 2, "
+                        f"'{refl_pt_gp}' using 1:2 notitle with points pt 7 ps 2.2 lc rgb '#FF6600'"
+                    )
         gp.write(cmd + "\n")
 
     subprocess.run(["gnuplot", gp_script], check=False)
-    for tmpf in (gp_script, fres_gp):
+    for tmpf in (gp_script, fres_gp, refl_gp, refl_pt_gp):
         if tmpf and os.path.isfile(tmpf):
             os.remove(tmpf)
 
@@ -416,6 +732,11 @@ def main():
     ap.add_argument("--h2", type=float, default=None)
     ap.add_argument("--freq", type=float, default=None)
     ap.add_argument("--k", type=parse_k_factor, default=1.333, help="Effective Earth radius K-factor: float (1.333), fraction (4/3, 2/3), or Infinity/0 (default: 1.333)")
+    ap.add_argument("--refl-mi", type=float, default=None, help="Optional reflection distance from TX (miles) to evaluate/plot")
+    ap.add_argument("--az-tx", type=float, default=None, help="True North TX->RX azimuth (deg)")
+    ap.add_argument("--az-rx", type=float, default=None, help="True North RX->TX azimuth (deg)")
+    ap.add_argument("--az-mn-tx", type=float, default=None, help="Magnetic North TX->RX azimuth (deg)")
+    ap.add_argument("--az-mn-rx", type=float, default=None, help="Magnetic North RX->TX azimuth (deg)")
     ap.add_argument("--out", default="lidar_profile.tsv")
     ap.add_argument("--out-plot", default="lidar_preview.png")
     ap.add_argument("--plot", action="store_true")
@@ -454,11 +775,10 @@ def main():
         summary_lines.append(ds_line)
         tile_urls.extend(collect_ept_tiles(ds["url"], args.lat1, args.lon1, args.lat2, args.lon2, half_w, args.res))
 
-    stream_line = f"Streaming {len(tile_urls)} EPT .laz tile(s) (width={args.width:.1f}m, res~={args.res:.1f}m) ..."
-    print(stream_line)
+    print(f"Streaming {len(tile_urls)} EPT .laz tile(s) (width={args.width:.1f}m, res~={args.res:.1f}m) ...")
 
     n_bins = max(2, int(math.ceil(path_len_m / args.step)))
-    bins = [{"gnd": [], "all": [], "bldg": [], "veg": [], "bridge": []} for _ in range(n_bins)]
+    bins = [{"gnd": [], "all": [], "bldg": [], "veg": [], "bridge": [], "water": []} for _ in range(n_bins)]
     total_pts = 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -481,13 +801,15 @@ def main():
                     b["veg"].append(z_m)
                 elif c_val == 17:
                     b["bridge"].append(z_m)
+                elif c_val == 9:
+                    b["water"].append(z_m)
 
     elapsed = time.time() - t_start
     proc_line = f"Processed {total_pts:,} corridor points in {elapsed:.1f}s ({len(tile_urls)} EPT .laz tiles, width={args.width:.1f}m, res~={args.res:.1f}m)."
     print(proc_line)
     summary_lines.append(proc_line)
 
-    ground_arr = [statistics.median(b["gnd"]) if b["gnd"] else None for b in bins]
+    ground_arr = [statistics.median(b["gnd"]) if b["gnd"] else (statistics.median(b["water"]) if b["water"] else None) for b in bins]
     valid_idx = [i for i, v in enumerate(ground_arr) if v is not None]
     if valid_idx:
         for i in range(n_bins):
@@ -526,7 +848,7 @@ def main():
         bldg_hag, veg_hag, brg_hag = max(0.0, bldg_ft - g_ft), max(0.0, veg_ft - g_ft), max(0.0, (brg_m - g_m) * M_TO_FT)
 
         if hag_ft < 3.0:
-            feat = "Ground"
+            feat = "Water" if len(b["water"]) >= 2 else "Ground"
         elif brg_hag >= max(bldg_hag, veg_hag) and brg_hag >= 3.0:
             feat = "Bridge"
         elif bldg_hag >= veg_hag and bldg_hag >= 3.0:
@@ -564,6 +886,7 @@ def main():
     print(clut_line)
     summary_lines.append(clut_line)
 
+    refl_best = None
     if args.freq and args.h1 is not None and args.h2 is not None:
         tx_ov_ft = rows_out[0][1] + args.h1
         rx_ov_ft = rows_out[-1][1] + args.h2
@@ -583,15 +906,40 @@ def main():
         if min_fres_info:
             d1_m, pct, dsm_ft, g_ft, hag_ft, feat = min_fres_info
             status = "PASS (>= 60%)" if pct >= 60.0 else "OBSTRUCTED (< 60%)"
+            k_str = "Infinity" if (args.k <= 0 or math.isinf(args.k)) else f"{args.k:.2f}"
             fres_line = (
-                f"Worst LiDAR Fresnel (K={'Infinity' if (args.k <= 0 or math.isinf(args.k)) else f'{args.k:.2f}'}) : {pct:.1f}% at {d1_m:.2f} mi "
-                f"({status}) -> {feat} {hag_ft:.1f} ft AGL (DSM {dsm_ft:.1f} ft / Gnd {g_ft:.1f} ft)"
+                f"Worst LiDAR Fresnel        : {pct:.1f}% at {d1_m:.2f} mi "
+                f"({status}) -> {feat} {hag_ft:.1f} ft AGL (DSM {dsm_ft:.1f} ft / Gnd {g_ft:.1f} ft) K={k_str}"
             )
             print(fres_line)
             summary_lines.append(fres_line)
 
+        refl_best, refl_fb = find_specular_reflection(
+            rows_out, dist_mi, args.freq, args.h1, args.h2, args.k, force_refl_mi=args.refl_mi
+        )
+        r_info = refl_best or refl_fb
+        if refl_best is not None:
+            r_line = (
+                f"Specular Reflection        : {refl_best['d1']:.2f} mi ({refl_best['feat']}, {refl_best['hag_ft']:.1f} ft clutter) | "
+                f"K_spec={refl_best['k_spec']:.2f} | N={refl_best['n_fres']:.1f} | Fade={refl_best['fade_db']:+.2f} dB"
+            )
+        elif refl_fb is not None:
+            r_line = f"Specular Reflection        : Blocked Ground Candidate at {refl_fb['d1']:.2f} mi ({refl_fb['feat']}, K_spec={refl_fb['k_spec']:.2f})"
+        else:
+            r_line = "Specular Reflection        : None (no specular reflection point in K=[0.67..1.33])"
+        print(r_line)
+        summary_lines.append(r_line)
+
+        if r_info is not None:
+            g_los_line = "Reflected Path (Ground)    : " + fmt_los_leg("TX->Refl", r_info["g_leg1_clr"], r_info["g_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["g_leg2_clr"], r_info["g_leg2_min"])
+            d_los_line = "Reflected Path (LiDAR DSM) : " + fmt_los_leg("TX->Refl", r_info["d_leg1_clr"], r_info["d_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["d_leg2_clr"], r_info["d_leg2_min"])
+            print(g_los_line)
+            print(d_los_line)
+            summary_lines.append(g_los_line)
+            summary_lines.append(d_los_line)
+
     if args.plot:
-        make_gnuplot_preview(args.out, args.out_plot, args, dist_mi, summary_lines=summary_lines)
+        make_gnuplot_preview(args.out, args.out_plot, args, dist_mi, summary_lines=summary_lines, refl_best=(refl_best or refl_fb), refl_blocked=(refl_best is None and refl_fb is not None))
 
 
 if __name__ == "__main__":
