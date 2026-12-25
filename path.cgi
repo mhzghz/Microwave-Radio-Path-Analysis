@@ -354,6 +354,89 @@ sub _add_title_box {
   unlink $tbox if -f $tbox;
 }
 
+sub _add_los_key {
+  my ($img_file, $width, $rx_ht, @sites) = @_;
+  return unless -f $img_file && @sites;
+
+  my $workdir = "_topo_tmp_$$";
+  mkdir $workdir unless -d $workdir;
+
+  my $pt = int($width / 100);
+  $pt = 12 if $pt < 12;
+  $pt = 22 if $pt > 22;
+
+  my @items = (@sites >= 2)
+    ? (["#00FF00", "$sites[0]"], ["#00FFFF", "$sites[1]"], ["#FFFF00", "$sites[0]+$sites[1]"])
+    : (["#00FF00", "$sites[0]"]);
+
+  my @rows;
+  if (defined $rx_ht && $rx_ht ne "") {
+    my $hdr_txt = "Line-of-Sight ($rx_ht ft Rx)";
+    $hdr_txt =~ s/%/%%/g;
+    $hdr_txt =~ s/^@//;
+    my $hdr_png = "$workdir/los_hdr.png";
+    unlink $hdr_png;
+    if (system(
+      "/usr/bin/convert", "-background", "none", "-fill", "#111111",
+      "-font", "DejaVu-Sans-Bold", "-pointsize", $pt,
+      "label:$hdr_txt", $hdr_png
+    ) == 0 && -f $hdr_png) {
+      push @rows, $hdr_png;
+    }
+  }
+
+  for my $idx (0 .. $#items) {
+    my ($hex, $lbl) = @{$items[$idx]};
+    $lbl =~ s/%/%%/g;
+    $lbl =~ s/^@//;
+    my $row_png = "$workdir/los_row_$idx.png";
+    unlink $row_png;
+    if (system(
+      "/usr/bin/convert", "-background", "none", "-fill", "#111111",
+      "-font", "DejaVu-Sans-Bold", "-pointsize", $pt,
+      "label:$lbl", $row_png
+    ) == 0 && -f $row_png) {
+      chomp(my $rh = `identify -format "%h" \Q$row_png\E 2>/dev/null`);
+      $rh = ($rh && $rh =~ /^\d+$/) ? int($rh) : ($pt + 4);
+      my $sw  = $rh - 4; $sw = 10 if $sw < 10;
+      my $y0  = int(($rh - $sw) / 2);
+      my $y1  = $y0 + $sw - 1;
+      my $pad = $sw + 10;
+      if (system(
+        "/usr/bin/convert", $row_png,
+        "-gravity", "West", "-background", "none", "-splice", "${pad}x0",
+        "-gravity", "NorthWest",
+        "-fill", $hex, "-stroke", "#222222", "-strokewidth", "1",
+        "-draw", "rectangle 0,$y0 $sw,$y1",
+        "-gravity", "North", "-background", "none", "-splice", "0x3",
+        $row_png
+      ) == 0 && -f $row_png) {
+        push @rows, $row_png;
+      }
+    }
+  }
+
+  if (@rows) {
+    my $bg_alpha = ($ck_bg_opacity > 0.75) ? $ck_bg_opacity : 0.85;
+    my $key_png  = "$workdir/los_key.png";
+    unlink $key_png;
+    if (system(
+      "/usr/bin/convert", @rows,
+      "-gravity", "West", "-background", "none", "-append",
+      "-background", "rgba(255,255,255,$bg_alpha)", "-flatten",
+      "-compose", "Copy", "-bordercolor", "rgba(255,255,255,$bg_alpha)", "-border", "12x8",
+      "-bordercolor", "#333333", "-border", "2",
+      $key_png
+    ) == 0 && -f $key_png) {
+      system("/usr/bin/convert", $img_file, $key_png,
+             "-gravity", $ck_gravity, "-geometry", "+20+20",
+             "-compose", "Over", "-composite", $img_file);
+    }
+    unlink $key_png if -f $key_png;
+  }
+  unlink $_ for @rows;
+}
+
 sub run_splat_topo {
   my ($arg_str, $title) = @_;
   my @raw = grep { length $_ } split(/\s+/, $arg_str);
@@ -361,6 +444,8 @@ sub run_splat_topo {
   my @args;
   my $out_arg = "";
   my ($has_ngs, $has_kml, $has_c, $has_geo) = (0, 0, 0, 0);
+  my @los_sites;
+  my $los_rx_ht = "";
 
   for (my $i = 0; $i < @raw; $i++) {
     my $tok = $raw[$i];
@@ -371,8 +456,20 @@ sub run_splat_topo {
     elsif (($tok eq "-s" || $tok eq "-b") && $i + 1 < @raw) {
       $i++; # Skip SPLAT city/county overlays
     }
+    elsif ($tok eq "-t") {
+      push @args, $tok;
+      for (my $j = $i + 1; $j < @raw && $raw[$j] !~ /^-/; $j++) {
+        if (-f $raw[$j] && open(my $qfh, "<", $raw[$j])) {
+          chomp(my $sname = <$qfh> // "");
+          close $qfh;
+          $sname =~ s/^\s+|\s+$//g;
+          push @los_sites, $sname if $sname ne "";
+        }
+      }
+    }
     elsif ($tok eq "-c") {
       $has_c = 1;
+      $los_rx_ht = $raw[$i + 1] if $i + 1 < @raw && $raw[$i + 1] !~ /^-/;
       push @args, $tok;
     }
     elsif ($tok eq "-ngs") {
@@ -540,6 +637,9 @@ sub run_splat_topo {
   _add_title_box($final_tmp, $out_w, $title);
 
   # Optional transparent color key directly on the map
+  if ($has_c && @los_sites && (!$ck_img || !-f $ck_img)) {
+    _add_los_key($final_tmp, $out_w, $los_rx_ht, @los_sites);
+  }
   if ($ck_img && -f $ck_img) {
     chomp(my $ck_dim = `identify -format "%w %h" \Q$ck_img\E 2>>'$workdir/run.log'`);
     my ($ck_w, $ck_h) = split(/\s+/, $ck_dim);
@@ -801,7 +901,7 @@ sub render_path_profile {
   print $gp "plot \"$prof_file\" title \"Earth Terrain Profile\" with filledcurves x1 lc rgb \"#BC6F6F\", "
           . "\"$c_plot\" title \"$k_dec Earth Curvature\" with filledcurves x1 lc rgb \"#446349\""
           . $clut_clause
-          . ", \"$ref_file\" title \"Reference Path\" with lines lw 1.5 lc rgb \"blue\", "
+          . ", \"$ref_file\" title \"Reference Path\" with lines lw 2.2 lc rgb \"blue\", "
           . "\"$f1_file\" using 1:2 title \"First Fresnel Zone\" with lines lw 1.5 lc rgb \"green\", "
           . "\"$f1_file\" using 1:3 notitle with lines lw 1.5 lc rgb \"green\", "
           . "\"$fn_file\" using 1:2 title \"$fres% First Fresnel Zone\" with lines lw 1.5 lc rgb \"red\", "
@@ -2540,7 +2640,8 @@ sub magnetic_declination {
 
 if ($do_lidar eq "yes" && $country_tx eq "United States" && (!defined $lidar_max_mi || $lidar_max_mi == 0 || $dist_mi <= $lidar_max_mi) && -x $lidar_python && -f $lidar_script) {
   my $lidar_job = sub {
-    my $l_res  = ($dist_mi <= 15) ? 4.0 : 8.0;
+    #my $l_res  = ($dist_mi <= 15) ? 4.0 : 8.0;
+	my $l_res = ($dist_mi < 5) ? 2.0 : ($dist_mi <= 15) ? 4.0 : 8.0;
     my $l_step = ($dist_mi <= 15) ? 10  : (($dist_mi <= 40) ? 20  : 35);
     my $k_arg  = ($k_str eq "Infinity") ? 0 : $k_dec;
     open(STDOUT, ">", "lidar.log");
@@ -2810,22 +2911,22 @@ open(F, ">", "splat2.gp") or die "Can't open splat2.gp: $!\n";
     # Do clutter
 	if ($do_div eq "yes") {
       # Do clutter and diversity antenna
-      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 1 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"reference-div.gp\" title \"Div. Reference Path\" with line lt 1 lw 1 linecolor rgb \"blue\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"reference-div.gp\" title \"Div. Reference Path\" with line lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
     }
 	elsif ($do_div eq "no") {
 	  # Do clutter, no diversity antenna
-	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 1 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"path-loss.gp\" title 'Path Loss' axes x1y2 lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"path-loss.gp\" title 'Path Loss' axes x1y2 lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
 	}
   }
   elsif ($clutter == 0) {
     # No clutter
     if ($do_div eq "yes") {
 	  # No clutter, but with diversity antenna
-      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 1 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"reference2-div.gp\" title \"Div. Reference Path\" with lines lt 1 lw 1 linecolor rgb \"blue\" dashtype 5, \"fresnel-div-nth.gp\" smooth csplines title \"Div. $fres% First Fresnel Zone\" lt 1 lw 1 linecolor rgb \"red\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"reference2-div.gp\" title \"Div. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, \"fresnel-div-nth.gp\" smooth csplines title \"Div. $fres% First Fresnel Zone\" lt 1 lw 1 linecolor rgb \"red\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
      }
 	 elsif ($do_div eq "no") {
 	  # No clutter, no diversity antenna
-	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 1 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"path-loss.gp\" title 'Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"path-loss.gp\" title 'Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
      }
   }
 close F;
