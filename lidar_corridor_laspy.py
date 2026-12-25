@@ -499,13 +499,35 @@ def fmt_dms_gp(deg_val, pos_hem, neg_hem):
     return f"{d:03d}\\U+00B0 {m:02d}\\U+0027 {s:05.2f}\" {hem}"
 
 
+def filter_bin_spikes(vals, is_bldg=False):
+    if not vals:
+        return []
+    s = sorted(vals, reverse=True)
+    # Remove isolated 1-2 point spikes (e.g. birds/clouds) jumping > 11 m above supported points
+    while len(s) >= 4 and (s[0] - s[2]) > 11.0:
+        if is_bldg and (s[0] - s[2]) <= 15.0:
+            break
+        s.pop(0)
+    while len(s) in (2, 3) and (s[0] - s[1]) > 14.0:
+        s.pop(0)
+    return s
+
+
 def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, refl_best=None, refl_blocked=False):
     if not shutil.which("gnuplot"):
         print("gnuplot not found; skipping --plot.")
         return
 
+    def bulge_at(d1_val):
+        if args.k <= 0 or math.isinf(args.k):
+            return 0.0
+        d2_val = max(0.0, dist_mi - d1_val)
+        return (d1_val * d2_val) / (1.5 * args.k)
+
     tmpdir = tempfile.gettempdir()
-    gp_script = os.path.join(tmpdir, f"_lidar_prev_{os.getpid()}.gp")
+    pid = os.getpid()
+    gp_script = os.path.join(tmpdir, f"_lidar_prev_{pid}.gp")
+    terr_gp   = os.path.join(tmpdir, f"_lidar_terr_{pid}.gp")
     has_los = args.freq and args.h1 is not None and args.h2 is not None
     with open(tsv_path, "r", encoding="utf-8") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
@@ -514,26 +536,52 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
 
     g_first = float(rows[0]["ground_ft"])
     g_last  = float(rows[-1]["ground_ft"])
-    d_first = float(rows[0]["dist_mi"])
-    d_last  = float(rows[-1]["dist_mi"])
 
-    y_min = min(float(r["ground_ft"]) for r in rows)
-    y_max = max(float(r["dsm_ft"]) for r in rows)
+    # Extend ground cleanly to exact 0.0 / dist_mi endpoints if survey boundary stopped short
+    plot_rows = list(rows)
+    if float(plot_rows[0]["dist_mi"]) > 0.005:
+        plot_rows.insert(0, {
+            "dist_mi": "0.000000", "ground_ft": f"{g_first:.2f}",
+            "dsm_ft": f"{g_first:.2f}", "bldg_ft": f"{g_first:.2f}",
+            "hag_ft": "0.00", "feature": "Ground"
+        })
+    if float(plot_rows[-1]["dist_mi"]) < dist_mi - 0.005:
+        plot_rows.append({
+            "dist_mi": f"{dist_mi:.6f}", "ground_ft": f"{g_last:.2f}",
+            "dsm_ft": f"{g_last:.2f}", "bldg_ft": f"{g_last:.2f}",
+            "hag_ft": "0.00", "feature": "Ground"
+        })
+
+    d_first = 0.0
+    d_last  = dist_mi
+    g_first_k = g_first + bulge_at(d_first)
+    g_last_k  = g_last  + bulge_at(d_last)
+
+    y_min = 999999.0
+    y_max = -999999.0
+    with open(terr_gp, "w", encoding="utf-8") as tf:
+        for r in plot_rows:
+            d1 = float(r["dist_mi"])
+            b  = bulge_at(d1)
+            gk = float(r["ground_ft"]) + b
+            dk = float(r["dsm_ft"]) + b
+            bk = float(r["bldg_ft"]) + b
+            y_min = min(y_min, gk)
+            y_max = max(y_max, dk)
+            tf.write(f"{d1:.6f}\t{gk:.3f}\t{dk:.3f}\t{bk:.3f}\n")
 
     fres_gp, refl_gp, refl_pt_gp = None, None, None
     if has_los:
-        fres_gp = os.path.join(tmpdir, f"_lidar_fres_{os.getpid()}.gp")
+        fres_gp = os.path.join(tmpdir, f"_lidar_fres_{pid}.gp")
         tx_ov = g_first + args.h1
         rx_ov = g_last + args.h2
         y_max = max(y_max, tx_ov, rx_ov)
         with open(fres_gp, "w", encoding="utf-8") as ff:
-            for r in rows:
+            for r in plot_rows:
                 d1 = float(r["dist_mi"])
                 d2 = max(0.0, dist_mi - d1)
-                h_lin = tx_ov + (rx_ov - tx_ov) * (d1 / dist_mi)
-                bulge = 0.0 if (args.k <= 0 or math.isinf(args.k)) else (d1 * d2) / (1.5 * args.k)
+                los = tx_ov + (rx_ov - tx_ov) * (d1 / dist_mi)
                 r1 = 72.05 * math.sqrt((d1 * d2) / (args.freq * dist_mi)) if (d1 > 0 and d2 > 0) else 0.0
-                los = h_lin - bulge
                 y_max = max(y_max, los + r1)
                 ff.write(
                     f"{d1:.6f}\t{los:.3f}\t{los - 0.6 * r1:.3f}\t{los + 0.6 * r1:.3f}"
@@ -541,27 +589,16 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
                 )
 
         if refl_best is not None:
-            refl_gp    = os.path.join(tmpdir, f"_lidar_refl_{os.getpid()}.gp")
-            refl_pt_gp = os.path.join(tmpdir, f"_lidar_rpt_{os.getpid()}.gp")
-            rd1 = refl_best["d1"]
-            rd2 = refl_best["d2"]
-            rzi = refl_best["zi"]
-            k_p = args.k
-            r_bulge = 0.0 if (k_p <= 0 or math.isinf(k_p)) else (rd1 * rd2) / (1.5 * k_p)
-            zi_c = rzi + r_bulge
+            refl_gp    = os.path.join(tmpdir, f"_lidar_refl_{pid}.gp")
+            refl_pt_gp = os.path.join(tmpdir, f"_lidar_rpt_{pid}.gp")
+            rd1  = refl_best["d1"]
+            rzi  = refl_best["zi"]
+            zi_k = rzi + bulge_at(rd1)
 
             with open(refl_gp, "w", encoding="utf-8") as rf:
-                pts_r = sorted({0.0, rd1, dist_mi} | {float(r["dist_mi"]) for r in rows})
-                for x in pts_r:
-                    d2x = max(0.0, dist_mi - x)
-                    bx = 0.0 if (k_p <= 0 or math.isinf(k_p)) else (x * d2x) / (1.5 * k_p)
-                    if x <= rd1:
-                        ry = tx_ov + (zi_c - tx_ov) * (x / rd1) - bx
-                    else:
-                        ry = zi_c + (rx_ov - zi_c) * ((x - rd1) / rd2) - bx
-                    rf.write(f"{x:.6f}\t{ry:.3f}\n")
+                rf.write(f"0.000000\t{tx_ov:.3f}\n{rd1:.6f}\t{zi_k:.3f}\n{dist_mi:.6f}\t{rx_ov:.3f}\n")
             with open(refl_pt_gp, "w", encoding="utf-8") as rpf:
-                rpf.write(f"{rd1:.6f}\t{rzi:.3f}\n")
+                rpf.write(f"{rd1:.6f}\t{zi_k:.3f}\n")
 
     y_low  = y_min - 15.0
     y_high = y_max + 28.0
@@ -588,16 +625,16 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
         gp.write("set term pngcairo enhanced size 2000,1600\n")
         gp.write(f"set output '{png_path}'\n")
         gp.write("set clip\nset border 7\n")
-        gp.write("set lmargin 16\nset rmargin 11\n")
         gp.write(f"set xrange [0:{dist_mi:.6f}]\n")
         gp.write(f"set yrange [{y_low:.2f}:{y_high:.2f}]\n")
         gp.write("set tics out\nset tics scale 2, 1\nset mxtics 10\nset mytics 10\n")
         gp.write("set grid back xtics ytics mxtics mytics\n")
         gp.write("set key below enhanced font 'Helvetica,16'\n")
+        gp.write("set style textbox 1 opaque fc rgb 'white' border lc rgb '#444444' lw 1.2 margins 3.0, 1.5\n")
         gp.write(f'set title "{{/:Bold USGS 3DEP Airborne LiDAR Corridor Profile ({args.tx_name} to {args.rx_name})}}\\n({dist_mi:.2f} mi / width {args.width:.0f} m / res {args.res:.1f} m)\\n " font "Helvetica,26"\n')
         gp.write(f'set xlabel "Distance Between {{/:Bold {args.tx_name}}} and {{/:Bold {args.rx_name}}} ({dist_mi:.2f} miles)\\n" font "Helvetica,20"\n')
         gp.write(f'set x2label "{{/:Bold Frequency: }} {freq_str}      {{/:Bold Azimuth: }} {az_str}" font "Helvetica,18" tc rgb "blue"\n')
-        gp.write("set ylabel 'Elevation - Above Mean Sea Level (feet)' font 'Helvetica,20' offset -4.5,0\n")
+        gp.write("set ylabel 'Elevation - Above Mean Sea Level (feet)' font 'Helvetica,20'\n")
         gp.write("set timestamp '%d-%b-%Y %H:%M CST' bottom font 'Helvetica'\n")
         gp.write("set style fill solid 0.90 noborder\n")
 
@@ -612,19 +649,30 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
         gp.write(f"set label '{{/:Bold Ant Hgt: }} {h2_lbl}' right at {dist_mi:.6f},graph 1.020 font 'Helvetica,13' tc rgb 'blue'\n")
 
         if has_los:
-            tx_ov_a = g_first + args.h1
-            rx_ov_a = g_last + args.h2
-            gp.write(f"set arrow from {d_first:.6f},{g_first:.2f} to {d_first:.6f},{tx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
-            gp.write(f"set arrow from {d_last:.6f},{g_last:.2f} to {d_last:.6f},{rx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
-            gp.write(f"set label '{tx_ov_a:.2f}' center rotate by 90 front at graph 0, first {tx_ov_a:.2f} offset -5.8,0 font 'Helvetica,13' tc rgb 'gray30'\n")
-            gp.write(f"set label '{rx_ov_a:.2f}' center rotate by 90 front at graph 1, first {rx_ov_a:.2f} offset 2.0,0 font 'Helvetica,13' tc rgb 'gray30'\n")
+            tx_ov_a = g_first_k + args.h1
+            rx_ov_a = g_last_k + args.h2
+            gp.write(f"set arrow from {d_first:.6f},{g_first_k:.2f} to {d_first:.6f},{tx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            gp.write(f"set arrow from {d_last:.6f},{g_last_k:.2f} to {d_last:.6f},{rx_ov_a:.2f} front head size screen 0.008,45.0,30.0 filled lw 3 lc rgb '#111111'\n")
+            gp.write(f"set label '{tx_ov_a:.2f}' left front boxed bs 1 at 0,{tx_ov_a:.2f} offset 0.8,0 font 'Helvetica,13' tc rgb '#111111'\n")
+            gp.write(f"set label '{rx_ov_a:.2f}' right front boxed bs 1 at {dist_mi:.6f},{rx_ov_a:.2f} offset -0.8,0 font 'Helvetica,13' tc rgb '#111111'\n")
+            if refl_best is not None:
+                rd1  = refl_best["d1"]
+                zi_k = refl_best["zi"] + bulge_at(rd1)
+                rlbl = f"Blocked Refl. {rd1:.2f} mi" if refl_blocked else f"Refl. {rd1:.2f} mi"
+                gp.write(f"set arrow from {rd1:.6f},{y_low + 2.0:.2f} to {rd1:.6f},{zi_k:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#FF6600'\n")
+                gp.write(f"set label '{rlbl}' center front at {rd1:.6f},{y_low + 2.0:.2f} tc rgb 'black' offset 0,1.2\n")
 
-        # Turkey perched on the highest tree (AGL)
-        tree_rows = [r for r in rows if r.get("feature") in ("Trees", "Trees/Unclass")]
+        # Turkey perched on the highest tree (AGL) in the middle portion of the plot
+        mid_tree_rows = [
+            r for r in rows
+            if r.get("feature") in ("Trees", "Trees/Unclass")
+            and (dist_mi * 0.18) <= float(r["dist_mi"]) <= (dist_mi * 0.82)
+        ]
+        tree_rows = mid_tree_rows or [r for r in rows if r.get("feature") in ("Trees", "Trees/Unclass")]
         if tree_rows:
             tallest_tree = max(tree_rows, key=lambda r: float(r["hag_ft"]))
             tx_t = float(tallest_tree["dist_mi"])
-            ty_t = float(tallest_tree["dsm_ft"])
+            ty_t = float(tallest_tree["dsm_ft"]) + bulge_at(tx_t)
             gp.write(f"set label '\\U+1F983' at {tx_t:.6f},{ty_t:.2f} center front offset 0,0.6 font ',30'\n")
 
         # Eagle flying in an open area with maximum sky clearance
@@ -633,15 +681,14 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
             d1 = float(r["dist_mi"])
             if d1 < dist_mi * 0.12 or d1 > dist_mi * 0.88:
                 continue
-            dsm_v = float(r["dsm_ft"])
+            dsm_v = float(r["dsm_ft"]) + bulge_at(d1)
             hag_v = float(r["hag_ft"])
             sky_floor = dsm_v
             if has_los:
                 d2 = max(0.0, dist_mi - d1)
                 h_lin = (g_first + args.h1) + ((g_last + args.h2) - (g_first + args.h1)) * (d1 / dist_mi)
-                bulge = 0.0 if (args.k <= 0 or math.isinf(args.k)) else (d1 * d2) / (1.5 * args.k)
                 r1 = 72.05 * math.sqrt((d1 * d2) / (args.freq * dist_mi)) if (d1 > 0 and d2 > 0) else 0.0
-                sky_floor = max(sky_floor, (h_lin - bulge) + r1)
+                sky_floor = max(sky_floor, h_lin + r1)
             gap = y_high - sky_floor
             score = (1 if hag_v < 5.0 else 0, gap)
             if best_eagle is None or score > best_eagle[0]:
@@ -664,19 +711,15 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
         if water_runs:
             widest = max(water_runs, key=len)
             mid_r  = widest[len(widest) // 2]
-            gp.write(f"set label '\\U+1F986' at {float(mid_r['dist_mi']):.6f},{float(mid_r['ground_ft']):.2f} center front offset 0,0.4 font ',30'\n")
-            if refl_best is not None:
-                rd1 = refl_best["d1"]
-                rzi = refl_best["zi"]
-                rlbl = f"Blocked Refl. {rd1:.2f} mi" if refl_blocked else f"Refl. {rd1:.2f} mi"
-                gp.write(f"set arrow from {rd1:.6f},{y_low + 2.0:.2f} to {rd1:.6f},{rzi:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#FF6600'\n")
-                gp.write(f"set label '{rlbl}' center front at {rd1:.6f},{y_low + 2.0:.2f} tc rgb 'black' offset 0,1.2\n")
+            dx_d   = float(mid_r["dist_mi"])
+            dy_d   = float(mid_r["ground_ft"]) + bulge_at(dx_d)
+            gp.write(f"set label '\\U+1F986' at {dx_d:.6f},{dy_d:.2f} center front offset 0,0.4 font ',30'\n")
 
         cmd = (
-            f"plot '{tsv_path}' using 1:3 title 'Trees / Above-Ground Clutter (DSM)' with filledcurves x1 lc rgb '#2E8B57', "
-            f"'{tsv_path}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#36454F', "
-            f"'{tsv_path}' using 1:2 title 'Bare Earth Ground (Class 2)' with filledcurves x1 lc rgb '#8B5A2B', "
-            f"'{tsv_path}' using 1:3 title 'DSM Max Surface' with lines lw 1.2 lc rgb '#1A331A'"
+            f"plot '{terr_gp}' using 1:3 title 'Trees / Above-Ground Clutter (DSM)' with filledcurves x1 lc rgb '#2E8B57', "
+            f"'{terr_gp}' using 1:4 title 'Buildings (Class 6)' with filledcurves x1 lc rgb '#36454F', "
+            f"'{terr_gp}' using 1:2 title 'Bare Earth Ground (Class 2, K={k_lbl})' with filledcurves x1 lc rgb '#8B5A2B', "
+            f"'{terr_gp}' using 1:3 title 'DSM Max Surface' with lines lw 1.2 lc rgb '#1A331A'"
         )
         if has_los and fres_gp:
             cmd += (
@@ -703,7 +746,7 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
         gp.write(cmd + "\n")
 
     subprocess.run(["gnuplot", gp_script], check=False)
-    for tmpf in (gp_script, fres_gp, refl_gp, refl_pt_gp):
+    for tmpf in (gp_script, terr_gp, fres_gp, refl_gp, refl_pt_gp):
         if tmpf and os.path.isfile(tmpf):
             os.remove(tmpf)
 
@@ -711,7 +754,6 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
         append_footer_block(png_path, summary_lines)
 
     print(f"Saved preview plot: {png_path}")
-
 
 def main():
     ap = argparse.ArgumentParser(description="Extract USGS 3DEP LiDAR buildings/trees along a microwave path (laspy).")
@@ -740,6 +782,7 @@ def main():
     ap.add_argument("--out", default="lidar_profile.tsv")
     ap.add_argument("--out-plot", default="lidar_preview.png")
     ap.add_argument("--plot", action="store_true")
+    ap.add_argument("--no-despike", action="store_true", help="Keep isolated 1-2 point bird/noise spikes")
     args = ap.parse_args()
 
     t_start = time.time()
@@ -833,22 +876,51 @@ def main():
     tallest_veg  = (0.0, 0.0)
     tallest_any  = (0.0, 0.0, "")
 
+    raw_bins = []
     for i, b in enumerate(bins):
         if not b["all"] or ground_arr[i] is None:
             continue
         d1_mi = min(dist_mi, ((i + 0.5) * args.step) / 1609.344)
-        g_m    = ground_arr[i]
-        dsm_m  = max(g_m, max(b["all"]))
-        bldg_m = max(g_m, max(b["bldg"]))   if b["bldg"]   else g_m
-        veg_m  = max(g_m, max(b["veg"]))    if b["veg"]    else g_m
-        brg_m  = max(g_m, max(b["bridge"])) if b["bridge"] else g_m
+        g_m   = ground_arr[i]
 
+        if args.no_despike:
+            c_all  = b["all"]
+            c_bldg = b["bldg"]
+            c_veg  = b["veg"]
+            c_brg  = b["bridge"]
+        else:
+            c_all  = filter_bin_spikes(b["all"], is_bldg=False) or b["all"]
+            c_bldg = filter_bin_spikes(b["bldg"], is_bldg=True) if b["bldg"] else []
+            c_veg  = filter_bin_spikes(b["veg"], is_bldg=False) if b["veg"] else []
+            c_brg  = filter_bin_spikes(b["bridge"], is_bldg=False) if b["bridge"] else []
+
+        dsm_m  = max(g_m, max(c_all))
+        bldg_m = max(g_m, max(c_bldg)) if c_bldg else g_m
+        veg_m  = max(g_m, max(c_veg))  if c_veg  else g_m
+        brg_m  = max(g_m, max(c_brg))  if c_brg  else g_m
+        top_support = sum(1 for z in c_all if (dsm_m - z) <= 10.0)
+        bldg_support = sum(1 for z in c_bldg if (bldg_m - z) <= 10.0)
+
+        raw_bins.append([d1_mi, g_m, dsm_m, bldg_m, veg_m, brg_m, len(b["water"]), len(c_all), top_support, bldg_support])
+
+    # Cross-bin 1-bucket isolated needle suppression (unless backed by >= 3 building roof points)
+    if not args.no_despike and len(raw_bins) >= 3:
+        hags = [rb[2] - rb[1] for rb in raw_bins]
+        for idx in range(1, len(raw_bins) - 1):
+            nb_max = max(hags[idx - 1], hags[idx + 1])
+            if (hags[idx] - nb_max) > 15.0 and raw_bins[idx][9] < 3 and raw_bins[idx][8] < 3:
+                cap_m = raw_bins[idx][1] + nb_max
+                raw_bins[idx][2] = min(raw_bins[idx][2], cap_m)
+                raw_bins[idx][3] = min(raw_bins[idx][3], cap_m)
+                raw_bins[idx][4] = min(raw_bins[idx][4], cap_m)
+
+    for d1_mi, g_m, dsm_m, bldg_m, veg_m, brg_m, w_cnt, n_pts, _, _ in raw_bins:
         g_ft, dsm_ft, bldg_ft, veg_ft = g_m * M_TO_FT, dsm_m * M_TO_FT, bldg_m * M_TO_FT, veg_m * M_TO_FT
         hag_ft = max(0.0, dsm_ft - g_ft)
         bldg_hag, veg_hag, brg_hag = max(0.0, bldg_ft - g_ft), max(0.0, veg_ft - g_ft), max(0.0, (brg_m - g_m) * M_TO_FT)
 
         if hag_ft < 3.0:
-            feat = "Water" if len(b["water"]) >= 2 else "Ground"
+            feat = "Water" if w_cnt >= 2 else "Ground"
         elif brg_hag >= max(bldg_hag, veg_hag) and brg_hag >= 3.0:
             feat = "Bridge"
         elif bldg_hag >= veg_hag and bldg_hag >= 3.0:
@@ -861,7 +933,7 @@ def main():
         if bldg_hag > tallest_bldg[0]: tallest_bldg = (bldg_hag, d1_mi)
         if veg_hag  > tallest_veg[0]:  tallest_veg  = (veg_hag,  d1_mi)
         if hag_ft   > tallest_any[0]:  tallest_any  = (hag_ft,   d1_mi, feat)
-        rows_out.append((d1_mi, g_ft, dsm_ft, bldg_ft, veg_ft, hag_ft, feat, len(b["all"])))
+        rows_out.append((d1_mi, g_ft, dsm_ft, bldg_ft, veg_ft, hag_ft, feat, n_pts))
 
     if not rows_out:
         sys.exit("No valid points landed inside the corridor.")
