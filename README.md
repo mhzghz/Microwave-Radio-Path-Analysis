@@ -148,4 +148,8 @@ sudo -u www-data /opt/lidar-venv/bin/python /usr/local/bin/lidar_corridor_laspy.
 --out /tmp/test_lidar.tsv --plot --out-plot /tmp/test_lidar.png
 ```
 
+To see all the different command line options:
+
+`sudo -u www-data /opt/lidar-venv/bin/python /usr/local/bin/lidar_corridor_laspy.py --help`
+
 ![Example LiDAR Profile](LiDARProfile1.png)
