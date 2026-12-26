@@ -115,4 +115,33 @@ This CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (wi
 
 ![Example Directional Rx Power - dBm](DirMap_TX.jpg)
 
+
+**LiDAR Path Profile**
+
+To setup the environment (will also require the standard Python libs/packages, imagemagick, fonts-dejavu-core, gsfonts, gnuplot, etc.)
+
+Run: `sudo python3 -m venv /opt/lidar-venv`
+Run: `sudo /opt/lidar-venv/bin/pip install "laspy[lazrs]"`
+
+If running via CGI/Apache/etc.:
+
+`sudo mkdir -p /var/cache/usgs-lidar`
+`sudo chown www-data:www-data /var/cache/usgs-lidar`
+
+The run:
+`sudo cp lidar_corridor_laspy.py /usr/local/bin/lidar_corridor_laspy.py`
+`sudo chmod 755 /usr/local/bin/lidar_corridor_laspy.py`
+
+Test it via the command line (as Apache user `www-data`):
+
+```
+sudo -u www-data /opt/lidar-venv/bin/python /usr/local/bin/lidar_corridor_laspy.py \
+--lat1 44.5133 --lon1 -88.0133 \
+--lat2 44.4750 --lon2 -87.9600 \
+--tx-name TX --rx-name RX \
+--h1 80 --h2 60 --freq 5.8 --k 4/3 \
+--width 30 --res 4.0 --step 10 \
+--out /tmp/test_lidar.tsv --plot --out-plot /tmp/test_lidar.png
+```
+
 ![Example LiDAR Profile](LiDARProfile1.png)
