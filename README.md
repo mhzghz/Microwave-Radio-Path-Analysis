@@ -120,16 +120,20 @@ This CGI creates a 1-click (stand-alone) interactive 3D CesiumJS fly-through (wi
 
 To setup the environment (will also require the standard Python libs/packages, imagemagick, fonts-dejavu-core, gsfonts, gnuplot, etc.)
 
-Run: `sudo python3 -m venv /opt/lidar-venv`
-Run: `sudo /opt/lidar-venv/bin/pip install "laspy[lazrs]"`
+`sudo python3 -m venv /opt/lidar-venv`
+
+`sudo /opt/lidar-venv/bin/pip install "laspy[lazrs]"`
 
 If running via CGI/Apache/etc.:
 
 `sudo mkdir -p /var/cache/usgs-lidar`
+
 `sudo chown www-data:www-data /var/cache/usgs-lidar`
 
-The run:
+Next run:
+
 `sudo cp lidar_corridor_laspy.py /usr/local/bin/lidar_corridor_laspy.py`
+
 `sudo chmod 755 /usr/local/bin/lidar_corridor_laspy.py`
 
 Test it via the command line (as Apache user `www-data`):
