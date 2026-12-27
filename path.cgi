@@ -14,9 +14,8 @@ $ENV{PATH} = "/bin:/usr/bin:/usr/local/bin";
 select STDOUT;
 $| = 1;
 use warnings;
+#use strict;
 use CGI::Carp qw(fatalsToBrowser);
-require "flush.pl";
-
 use Math::Trig;
 use Math::Complex;
 use Time::Piece; 
@@ -43,7 +42,8 @@ my $pdfdir     = "../pdf"; # Location of coax/waveguide PDF datasheets
 my $gnuplot    = "/usr/bin/gnuplot";
 my $htmldoc    = "/usr/bin/htmldoc";
 my $do_utm     = "yes"; # Calculates UTM coordinates - Requires the installation of Geo::Coordinates::UTM
-my $do_lulc    = "yes"; # Generates U.S land coverage maps - Requires land usage data and the "ptelev" util from FCC's TVStudy program: https://www.fcc.gov/oet/tvstudy
+my $do_lulc    = "yes"; # Generates U.S land coverage maps - Requires land usage data and the "ptelev" util from FCC's TVStudy program
+                        #  https://www.fcc.gov/oet/tvstudy
 my $do_vinc    = "yes"; # Uses the proper Vincenty great-circle distance calculations 
                         # Requires the installation of GIS::Distance / https://metacpan.org/pod/GIS::Distance::Vincenty
 
@@ -52,9 +52,10 @@ my $title_gravity = "North";      # North (top-center) or NorthWest (top-left)
 my $ck_gravity    = "SouthWest";  # SouthWest, SouthEast, NorthEast, or NorthWest
 my $ck_bg_opacity = 0.55;         # 0 = 100% transparent; 0.55 = frosted backing
 
-my $DEBUG      = 0;  # 0=leave temp files 1=delete temp file
-my $do_ai      = "yes";  # Fancy AI Experiments - Install: cpanm GD LWP::UserAgent LWP::Protocol::https
+my $DEBUG        = 0;      # 0=leave temp files 1=delete temp file
+my $do_ai        = "yes";  # Fancy AI Experiments - Install: cpanm GD LWP::UserAgent LWP::Protocol::https
 my $do_lidar     = "yes";  # Queries USGS 3DEP Airborne LiDAR DSM (US only)
+my $lidar_max_mi = 0;      # 0 = no distance limit
 my $lidar_python = "/opt/lidar-venv/bin/python";
 my $lidar_script = "/usr/local/bin/lidar_corridor_laspy.py";
 my $lidar_cache  = "/var/cache/usgs-lidar/usgs_lidar_resources.geojson";
@@ -75,11 +76,18 @@ $mday = sprintf "%02.0f", $mday;
 $year = sprintf "%02.0f", $year;
 $year = 1900 + $year;
 
-my $RAN = sprintf "%.f", rand(10000000);
-mkdir "tmp" unless -d "tmp";
-mkdir "tmp/$mon-$mday" unless -d "tmp/$mon-$mday";
-mkdir "tmp/$mon-$mday/$RAN";
-chdir "tmp/$mon-$mday/$RAN";
+mkdir "tmp" or die "Can't create tmp: $!\n" unless -d "tmp";
+mkdir "tmp/$mon-$mday" or die "Can't create tmp/$mon-$mday: $!\n" unless -d "tmp/$mon-$mday";
+my $RAN;
+for (1 .. 20) {
+  my $cand = sprintf "%07d", int(rand(10000000));
+  if (mkdir "tmp/$mon-$mday/$cand") {
+    $RAN = $cand;
+    last;
+  }
+}
+die "Can't create unique working directory\n" unless defined $RAN;
+chdir "tmp/$mon-$mday/$RAN" or die "Can't chdir to working directory: $!\n";
 
 if ($do_lulc eq "yes") {
   # LOL
@@ -92,11 +100,14 @@ if ($do_lulc eq "yes") {
 ## Print MIME
 #
 print "content-type:text/html\n\n";
-&flush(STDOUT);
 
 ## Read Web Browser Environment
 #
-read(STDIN, $buffer, $ENV{'CONTENT_LENGTH'});
+my $clen = $ENV{'CONTENT_LENGTH'} // 0;
+$clen =~ tr/0-9//cd;
+$clen = 0 if $clen eq "" || $clen > 1048576;
+$buffer = "";
+read(STDIN, $buffer, $clen) if $clen > 0;
 @pairs = split(/&/, $buffer);
 foreach $pair (@pairs) {
   ($name, $value) = split(/=/, $pair);
@@ -256,9 +267,26 @@ my $ht_hrbwet_val = $FORM{'ht_hrbwet_val'};
 
 ## Subroutines
 #
+sub html_esc {
+  my ($s) = @_;
+  return "" unless defined $s;
+  $s =~ s/&/&amp;/g;
+  $s =~ s/</&lt;/g;
+  $s =~ s/>/&gt;/g;
+  $s =~ s/"/&quot;/g;
+  $s =~ s/'/&#39;/g;
+  return $s;
+}
+
 sub System {
+  if (@_ > 1) {
+    if ((0xffff & system @_) != 0) {
+      print STDERR "error: $!\n";
+      exit 1;
+	}
+    return;
+  }
   my ($cmd) = @_;
-  $cmd = $args unless defined $cmd;
   if ((0xffff & system $cmd) != 0 ) {
     print STDERR "error: $!\n";
     exit 1;
@@ -972,6 +1000,11 @@ if ($LON2_S >= 60) {
   exit 1;
 }
 
+$LAT1_val = ($LAT1_val eq "South") ? "South" : "North";
+$LON1_val = ($LON1_val eq "East")  ? "East"  : "West";
+$LAT2_val = ($LAT2_val eq "South") ? "South" : "North";
+$LON2_val = ($LON2_val eq "East")  ? "East"  : "West";
+
 if ($LAT1_val eq "North") {
   $LAT1 = sprintf "%.6f", $LAT1_D + ($LAT1_M / 60) + ($LAT1_S / 3600);
   $LAT1_gnu = "N";
@@ -1092,10 +1125,12 @@ elsif ($frq_div_val eq "MHz") {
 
 if ($frq_mhz_div > 40000) {
   print "<font color=\"red\"><b>BAD DIVERSITY FREQUENCY (20 - 40,000 MHz): $frq_mhz_div MHz</b></font>";
+  exit 1;
 }
 
 if ($frq_ghz_div > 40) {
   print "<font color=\"red\"><b>BAD DIVERSITY FREQUENCY (.020 - 40 GHz): $frq_ghz_div GHz</b></font>";
+  exit 1;
 }
 
 ## Calculate Wavelength
@@ -1196,12 +1231,12 @@ if (!$tx_name) {
   $tx_name = "TX";
 }
   
-if ($tx_len < 1|| !$tx_len) {
+if (!$tx_len || $tx_len <= 0) {
   print "<font color=\"red\"><b>YOU NEED TO ENTER THE TRANSMITTER'S TOTAL CABLE LENGTH: $tx_len</b></font>";
   exit 1;
 }
 
-if ($tx_ant_ht < 1 || !$tx_ant_ht) {
+if (!$tx_ant_ht || $tx_ant_ht <= 0) {
   print "<font color=\"red\"><b>YOU NEED TO ENTER THE TRANSMITTER'S ANTENNA HEIGHT: $tx_ant_ht</b></font>";
   exit 1;
 }
@@ -1242,12 +1277,17 @@ if (!$rx_name) {
   $rx_name = "RX";
 }
 
-if ($rx_len < 1 || !$rx_len) {
+if ($rx_name eq $tx_name) {
+  $rx_name = substr($rx_name, 0, 13) . "RX";
+}
+
+
+if (!$rx_len || $rx_len <= 0) {
   print "<font color=\"red\"><b>YOU NEED TO ENTER THE RECEIVER'S TOTAL CABLE LENGTH: $rx_len</b></font>";
   exit 1;
 }
 
-if ($rx_ant_ht < 1 || !$rx_ant_ht) {
+if (!$rx_ant_ht || $rx_ant_ht <= 0) {
   print "<font color=\"red\"><b>YOU NEED TO ENTER THE RECEIVER'S ANTENNA HEIGHT: $rx_ant_ht</b></font>";
   exit 1;
 }
@@ -1293,10 +1333,10 @@ if ($rx_div_ant_ht <= 1) {
   $div_m         = sprintf "%.2f", 0;
   $div_ant_dbi   = sprintf "%.2f", 0;
   $div_ant_dbd   = sprintf "%.2f", 0;
-  $div_ft_check = "";
-  $div_gain_check = "";
   $div_ant_ht_ft = "Not Applicable";
   $div_ant_ht_m  = "N/A";
+  $div_ft_check = "";
+  $div_gain_check = "";
   $rx_div_ant_gain_radome = sprintf "%.2f", 0;
 }
 elsif ($rx_div_ant_ht > 1) {
@@ -1434,6 +1474,8 @@ if (!$baro) {
 ## Get K-Factor
 #
 # check3 = Would You Like to Calculate the Effective Earth Radius, K-Factor?
+$check3 = (defined $check3 && $check3 eq "yes") ? "yes" : "no";
+
 if ($check3 eq "yes") {
   $k_ht =~ tr/0-9//csd; # Get general site elevation for k-factor
 
@@ -1480,6 +1522,8 @@ if ($check3 eq "yes") {
   $k_val   = "Calculated";
 }
 elsif ($check3 eq "no") {
+  $k =~ tr|0-9/||csd;
+
   if ($k eq "5/12") {
     $k = 0.417;
     $k_str = "5/12";
@@ -1536,6 +1580,10 @@ elsif ($check3 eq "no") {
     $k = 100.000;
     $k_str = "Infinity";
   }
+  else {
+    $k = 1.333;
+    $k_str = "4/3";
+  }	
   
   ## Calculate N-units based on K-factor
   $nunits = 179.3 * (ln ((1 / 0.04665) * (1 - (1 / $k))));
@@ -1638,6 +1686,10 @@ if ($polar eq "Vertical") {
 elsif ($polar eq "Horizontal") {
   $ant = 0; # Horizontal
 }
+else {
+  $polar = "Vertical";
+  $ant = 1;
+}
 
 ## Get Longley-Rice Confidence and Time
 #
@@ -1669,6 +1721,10 @@ elsif ($climate eq "Maritime Temperate, Overland") {
 }
 elsif ($climate eq "Maritime Temperate, Oversea") {
   $cli = 7;
+}
+else {
+  $climate = "Continental Temperate";
+  $cli = 5;
 }
 
 ## Attempt to Get UTM Coordinates
@@ -1710,7 +1766,6 @@ print "<div id=\"status_msg\" style=\"font-size:14px;color:#555;\">Looking Up Si
 print "<div style=\"font-size:12px;color:#888;margin-top:10px;\">Please wait (typically 20&ndash;30 seconds; longer for High/Slow).</div>\n";
 print "</div>\n";
 print "<!-- " . (" " x 2048) . " -->\n";
-&flush(STDOUT);
 
 ## Attempt to Get the State from the TX LAT/LON
 #
@@ -1982,9 +2037,7 @@ open(LR, ">", "rx.lrp") or die "Can't open rx.lrp: $!\n";
   print LR "0\n";        # Effective Radiated Power (ERP) in Watts (optional)
 close LR;
 
-print "<script>document.getElementById('status_msg').textContent='Running SPLAT! Terrain Profile Analysis...';</script>
-";
-&flush(STDOUT);
+print "<script>document.getElementById('status_msg').textContent='Running SPLAT! Terrain Profile Analysis...';</script>";
 
 # Run SPLAT!
 #
@@ -2134,36 +2187,36 @@ else {
   if ($do_div eq "yes") {
 	# Diversity: TX -> RX Primary Path
     system("$splat -t tx.qth -r rx.qth -p pro1 -e ElevPro1 -gc $gc_ft -H PathProfile1 -l PathLoss1 -m $k -f $frq_mhz -fz $fres -o TopoMap -sc -png -itwom -imperial -gpsav -kml -d $splatdir >/dev/null 2>&1");
-    system("/bin/mv profile.gp profile1.gp");
-    system("/bin/mv reference.gp reference1.gp");
-    system("/bin/mv fresnel.gp fresnel1.gp");
-    system("/bin/mv fresnel_pt_6.gp fresnel_pt_61.gp");
-    system("/bin/mv curvature.gp curvature1.gp");
-    system("/bin/mv elevation-profile.gp elevation-profile1.gp");
-    system("/bin/mv elevation-reference.gp elevation-reference1.gp");
-    system("/bin/mv elevation-clutter.gp elevation-clutter1.gp >/dev/null 2>&1");
+	 rename("profile.gp", "profile1.gp");
+     rename("reference.gp", "reference1.gp");
+     rename("fresnel.gp", "fresnel1.gp");
+     rename("fresnel_pt_6.gp", "fresnel_pt_61.gp");
+     rename("curvature.gp", "curvature1.gp");
+     rename("elevation-profile.gp", "elevation-profile1.gp");
+     rename("elevation-reference.gp", "elevation-reference1.gp");
+     rename("elevation-clutter.gp", "elevation-clutter1.gp") if -f "elevation-clutter.gp";
     
 	# Diversity: TX -> RX Diversity Path
     system("$splat -t tx.qth -r rx-div.qth -p pro1-div -e ElevPro1-div -gc $gc_ft -H PathProfile1-div -l PathLoss1-div -m $k -f $frq_mhz -fz $fres -sc -png -itwom -gpsav -imperial -d $splatdir >/dev/null 2>&1");
-    system("/bin/mv profile.gp profile1-div.gp");
-    system("/bin/mv reference.gp reference1-div.gp");
-    system("/bin/mv fresnel.gp fresnel1-div.gp");
-    system("/bin/mv fresnel_pt_6.gp fresnel_pt_61-div.gp");
-    system("/bin/mv curvature.gp curvature1-div.gp");
-    system("/bin/mv elevation-profile.gp elevation-profile1-div.gp");
-    system("/bin/mv elevation-reference.gp elevation-reference1-div.gp");
-    system("/bin/mv elevation-clutter.gp elevation-clutter1-div.gp >/dev/null 2>&1");
+    rename("profile.gp", "profile1-div.gp");
+    rename("reference.gp", "reference1-div.gp");
+    rename("fresnel.gp", "fresnel1-div.gp");
+    rename("fresnel_pt_6.gp", "fresnel_pt_61-div.gp");
+    rename("curvature.gp", "curvature1-div.gp");
+    rename("elevation-profile.gp", "elevation-profile1-div.gp");
+    rename("elevation-reference.gp", "elevation-reference1-div.gp");
+    rename("elevation-clutter.gp", "elevation-clutter1-div.gp") if -f "elevation-clutter.gp";
 
 	# Diversity: RX Diversity Path -> TX
     system("$splat -t rx-div.qth -r tx.qth -p pro2-div -e ElevPro2-div -gc $gc_ft -H PathProfile2-div -l PathLoss2-div -m $k -f $frq_mhz -fz $fres -sc -png -itwom -gpsav -imperial -d $splatdir >/dev/null 2>&1");
-    system("/bin/mv profile.gp profile2-div.gp");
-    system("/bin/mv reference.gp reference2-div.gp");
-    system("/bin/mv fresnel.gp fresnel2-div.gp");
-    system("/bin/mv fresnel_pt_6.gp fresnel_pt_62-div.gp");
-    system("/bin/mv curvature.gp curvature2-div.gp");
-    system("/bin/mv elevation-profile.gp elevation-profile2-div.gp");
-    system("/bin/mv elevation-reference.gp elevation-reference2-div.gp");
-    system("/bin/mv elevation-clutter.gp elevation-clutter2-div.gp >/dev/null 2>&1");
+	 rename("profile.gp", "profile2-div.gp");
+     rename("reference.gp", "reference2-div.gp");
+     rename("fresnel.gp", "fresnel2-div.gp");
+     rename("fresnel_pt_6.gp", "fresnel_pt_62-div.gp");
+     rename("curvature.gp", "curvature2-div.gp");
+     rename("elevation-profile.gp", "elevation-profile2-div.gp");
+     rename("elevation-reference.gp", "elevation-reference2-div.gp");
+     rename("elevation-clutter.gp", "elevation-clutter2-div.gp") if -f "elevation-clutter.gp";
 
 	# Diversity: RX Primary Path -> TX
 	system("$splat -t rx.qth -r tx.qth -p pro2 -e ElevPro2 -gc $gc_ft -H PathProfile2 -l PathLoss2 -m $k -f $frq_mhz -fz $fres -sc -png -itwom -imperial -gpsav -d $splatdir >/dev/null 2>&1");
@@ -2171,6 +2224,14 @@ else {
   elsif ($do_div eq "no") {
 	# Non-Diversity: TX -> RX
     system("$splat -t tx.qth -r rx.qth -p pro1 -e ElevPro1 -gc $gc_ft -H PathProfile1 -l PathLoss1 -m $k -f $frq_mhz -fz $fres -o TopoMap -sc -png -itwom -imperial -gpsav -kml -d $splatdir >/dev/null 2>&1");
+     rename("profile.gp", "profile1.gp");
+     rename("reference.gp", "reference1.gp");
+     rename("fresnel.gp", "fresnel1.gp");
+     rename("fresnel_pt_6.gp", "fresnel_pt_61.gp");
+     rename("curvature.gp", "curvature1.gp");
+     rename("elevation-profile.gp", "elevation-profile1.gp");
+     rename("elevation-reference.gp", "elevation-reference1.gp");
+     rename("elevation-clutter.gp", "elevation-clutter1.gp") if -f "elevation-clutter.gp";
 
 	# Non-Diversity; RX -> TX
 	system("$splat -t rx.qth -r tx.qth -p pro2 -e ElevPro2 -gc $gc_ft -H PathProfile2 -l PathLoss2 -m $k -f $frq_mhz -fz $fres -sc -png -itwom -imperial -gpsav -d $splatdir >/dev/null 2>&1");
@@ -2185,13 +2246,11 @@ close $pin;
 
 ($first_dist, $first_elev) = split('\t', $raw_prof[0]);
 $new_elev = $first_elev - $tx_ant_ht_ft;
-$new_elev = 0 if $new_elev < 0;
 $tx_elv_ft = sprintf "%.2f", $new_elev;
 $tx_elv_m  = sprintf "%.2f", $new_elev * 0.3048;
 
 ($last_dist, $last_elev) = split('\t', $raw_prof[-1]);
 $new_elev = $last_elev - $rx_ant_ht_ft;
-$new_elev = 0 if $new_elev < 0;
 $rx_elv_ft = sprintf "%.2f", $new_elev;
 $rx_elv_m  = sprintf "%.2f", $new_elev * 0.3048;
 
@@ -2275,6 +2334,8 @@ $obs5 = shift @OBS;
 
 ## Get ITWOM Path Loss Value - Primary
 #
+$itm = sprintf "%.2f", 0;
+
 open(F, "<", "$rx_name-to-$tx_name.txt") or die "Can't open file $rx_name-to-$tx_name.txt: $!\n";
   while (<F>) {
     chomp;
@@ -2289,6 +2350,7 @@ close F;
 ## Get ITWOM Path Loss Value - Diversity
 #
 if ($do_div eq "yes") {
+  $div_itm = sprintf "%.2f", 0;
   open(F, "<", "$rx_div_name-to-$tx_name.txt") or die "Can't open file $rx_div_name-to-$tx_name.txt: $!\n";
     while (<F>) {
       chomp;
@@ -2306,7 +2368,6 @@ elsif ($do_div eq "no") {
 }
 
 print "<script>document.getElementById('status_msg').textContent='Rendering Path Loss, Directional & Line-of-Sight Maps...';</script>\n";
-&flush(STDOUT);
 
 ## Generate ITWOM Path Loss, Line-of-Sight, Topo Map, and AI Report in Background
 #
@@ -2339,6 +2400,13 @@ else {
 
 if ($do_ai eq "yes") {
   push @bg_jobs, sub {
+	open(STDOUT, ">", "/dev/null");
+    open(STDERR, ">&STDOUT");
+    system("/usr/local/bin/rf_link_report.pl",
+      "--lat1", $LAT1, "--lon1", $LON1_geo, "--h1", $tx_ant_ht_m, "--name1", $tx_name,
+      "--lat2", $LAT2, "--lon2", $LON2_geo, "--h2", $rx_ant_ht_m, "--name2", $rx_name,
+      "--freq", $frq_ghz, "--k", $k_dec, "--map", "sat", "--clutter", "auto",
+      "--out", "rf_report_topo.jpg");
     };
 }
 
@@ -2585,8 +2653,9 @@ sub magnetic_declination {
   return($decl);
 }}
 
-  $day_of_year = localtime->yday + 1;
-  $dec_date    = sprintf "%.2f", $year + ($day_of_year / 365);
+   my $gm_now   = Time::Piece::gmtime();
+   $day_of_year = $gm_now->yday + 1;
+   $dec_date    = sprintf "%.2f", $year + ($day_of_year / ($gm_now->is_leap_year ? 366 : 365));
 
   # TX Site
   $magdec_tx = sprintf "%.2f", magnetic_declination($LON1_geo, $LAT1, $tx_elv_m, $dec_date);
@@ -2696,19 +2765,19 @@ $tilt_rt = sprintf "%+.2f", $rt_deg;
 
 my $abs_tilt_rad = deg2rad(abs($tilt));
 my $half_bw_rad  = deg2rad($tx_ant_bw) / 2;
-my $tan_in       = tan($abs_tilt_rad + $half_bw_rad);
+my $tan_in       = (($abs_tilt_rad + $half_bw_rad) < (pi / 2)) ? tan($abs_tilt_rad + $half_bw_rad) : 0;
 my $tan_out      = tan($abs_tilt_rad - $half_bw_rad);
 
-$inner    = ($tan_in > 0) ? ($tx_ant_ht_ov_ft / $tan_in) / 5280 : 0;
+$inner    = ($tan_in > 0) ? ($tx_ant_ht_ft / $tan_in) / 5280 : 0;
 $inner_mi = ($inner > 0) ? sprintf("%.2f", $inner) : "Error";
 $inner_km = ($inner > 0) ? sprintf("%.2f", $inner * 1.609344) : "Error";
 
-if (abs($tilt) < 1e-6 || $tan_out <= 0) {
+if (abs($tilt) < 1e-6 || $tan_out <= 0 || ($abs_tilt_rad - $half_bw_rad) >= (pi / 2)) {
   $outer_mi = "Horizon";
   $outer_km = "Horizon";
 }
 else {
-  $outer    = ($tx_ant_ht_ov_ft / $tan_out) / 5280;
+  $outer    = ($tx_ant_ht_ft / $tan_out) / 5280;
   $outer_mi = sprintf "%.2f", $outer;
   $outer_km = sprintf "%.2f", $outer * 1.609344;
   if ($outer <= 0 || $outer > $dist_mi) {
@@ -2925,7 +2994,7 @@ open(F, ">", "splat2.gp") or die "Can't open splat2.gp: $!\n";
   }
 close F;
 
-&System($args = "$gnuplot splat2.gp >/dev/null 2>&1");
+&System("$gnuplot splat2.gp >/dev/null 2>&1");
 
 ## Climate & Terrain Factors
 #
@@ -2973,8 +3042,10 @@ $ter_w = sqrt(abs(($Esq / $ter_size) - (($Eds / $ter_size) ** 2)));
 $rough_calc_ft = sprintf "%.1f", $ter_w;
 $rough_calc_m  = sprintf "%.1f", $ter_w * 0.3048;
 
-# User supplie terrain roughness factor
+# User supplied terrain roughness factor
 $rough =~ tr/0-9.//csd;
+$check4 = (defined $check4 && $check4 eq "yes") ? "yes" : "no";
+$rough_val = (defined $rough_val && $rough_val eq "meters") ? "meters" : "feet";
 
 if ($check4 eq "yes") {
   if ($rough_val eq "meters") {
@@ -3014,6 +3085,11 @@ if ($check4 eq "yes") {
   elsif ($rough_hum eq "Dry Areas") {
     $cli_vig = sprintf "%.2f", 0.5 * (($rough_ft / 50) ** -1.3);
     $cli_val = "Calculated"
+  }
+  else {
+    $rough_hum = "Average or Temperate Areas";
+    $cli_vig = sprintf "%.2f", 1.0 * (($rough_ft / 50) ** -1.3);
+    $cli_val = "Calculated";
   }
 
   $cli_vig_calc = $cli_vig;
@@ -3060,6 +3136,11 @@ elsif ($check4 eq "no") {
     ($null, $vig_val) = split ':', $vigants;
     $vig_val = substr ($vig_val, 1, ((length $vig_val) - 1));
 	$cli_val = "Supplied";
+  }
+  else {
+    $cli_vig = sprintf "%.2f", 1.00;
+    $vig_val = "Average terrain, with some roughness";
+    $cli_val = "Supplied";
   }
 }
 
@@ -4193,44 +4274,44 @@ sub Cable {
   elsif ($val eq "Belden 9913 (RG-8)") {
     $loss_per_foot = ((0.12050 * sqrt $frq_mhz) + (0.00066 * $frq_mhz)) / 100;
     $loss_per_meter = $loss_per_foot * 3.2808399;
-	$cab_desc1 = "<a href=\"$pdfdir/9913.pdf\">Belden 9913</a><br>RG-8, #10 Solid Core, PE Dielc.";
+	$cab_desc1 = "<a href=\"$pdfdir/9913.pdf\" target=\"_blank\">Belden 9913</a><br>RG-8, #10 Solid Core, PE Dielc.";
     $cab_desc2 = "Belden 9913<br>RG-8, #10 Solid Core, PE Dielc.";
   }
   elsif ($val eq "Belden 8237 (RG-8)") {
     $loss_per_foot = ((0.16925 * sqrt $frq_mhz) + (0.00204 * $frq_mhz)) / 100;
     $loss_per_meter = $loss_per_foot * 3.2808399;
-    $cab_desc1 = "<a href=\"$pdfdir/8237.pdf\">Belden 8237</a><br>RG-8, #13 Strd. Core, PE Dielc.";
+    $cab_desc1 = "<a href=\"$pdfdir/8237.pdf\" target=\"_blank\">Belden 8237</a><br>RG-8, #13 Strd. Core, PE Dielc.";
     $cab_desc2 = "Belden 8237<br>RG-8, #13 Strnd. Core, PE Dielc.";
   }
   elsif ($val eq "Belden 8267 (RG-213)") {
     $loss_per_foot = ((0.18993 * sqrt $frq_mhz) + (0.00216 * $frq_mhz)) / 100;
     $loss_per_meter = $loss_per_foot * 3.2808399;
-    $cab_desc1 = "<a href=\"$pdfdir/8267.pdf\">Belden 8267</a><br>RG-8, #13 Strd. Core, PE Dielc., MIL-SPEC";
+    $cab_desc1 = "<a href=\"$pdfdir/8267.pdf\" target=\"_blank\">Belden 8267</a><br>RG-8, #13 Strd. Core, PE Dielc., MIL-SPEC";
     $cab_desc2 = "Belden 8267<br>RG-8, #13 Strnd. Core, PE Dielc., MIL-SPEC";
   }
   elsif ($val eq "Belden 9258 (RG-8X)") {
     $loss_per_foot = ((0.26904 * sqrt $frq_mhz) + (0.00572 * $frq_mhz)) / 100;
     $loss_per_meter = $loss_per_foot * 3.2808399;
-    $cab_desc1 = "<a href=\"$pdfdir/9258.pdf\">Belden 9258</a><br>RG-8X, #16 Strd. Core, PE Dielc.";
+    $cab_desc1 = "<a href=\"$pdfdir/9258.pdf\" target=\"_blank\">Belden 9258</a><br>RG-8X, #16 Strd. Core, PE Dielc.";
     $cab_desc2 = "Belden 9258<br>RG-8X, #16 Strnd. Core, PE Dielc.";
   }
   elsif ($val eq "Belden 8240 (RG-58)") {
     $loss_per_foot = ((0.34190 * sqrt $frq_mhz) + (0.00377 * $frq_mhz)) / 100;
     $loss_per_meter = $loss_per_foot * 3.2808399;
-    $cab_desc1 = "<a href=\"$pdfdir/8240.pdf\">Belden 8240</a><br>RG-58, #20 Solid Core, PE Dielc.";
+    $cab_desc1 = "<a href=\"$pdfdir/8240.pdf\" target=\"_blank\">Belden 8240</a><br>RG-58, #20 Solid Core, PE Dielc.";
     $cab_desc2 = "Belden 8240<br>RG-58, #20 Solid Core, PE Dielc.";
   }
   elsif ($val eq "M&P AIRBORNE 10") {
     if ($frq_mhz <= 12000) {
       $loss_per_foot = (1.242 + 0.001312 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/MP-Airborne10.pdf\">M&amp;P AIRBORNE 10</a><br>3/8\" PE Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/MP-Airborne10.pdf\" target=\"_blank\">M&amp;P AIRBORNE 10</a><br>3/8\" PE Dielectric";
       $cab_desc2 = "M&amp;P AIRBORNE 10<br>3/8\" PE Dielectric";
    }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/MP-Airborne10.pdf\">M&amp;P AIRBORNE 10</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/MP-Airborne10.pdf\" target=\"_blank\">M&amp;P AIRBORNE 10</a><br>Exceeds Frequency Limit";
 	  $cab_desc2 = "M&amp;P AIRBORNE 10<br>Exceeds Frequency Limit";
     }
   }
@@ -4238,13 +4319,13 @@ sub Cable {
     if ($frq_mhz <= 12000) {
       $loss_per_foot =  (1.3126 + 0.00135 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/MP-BroadPro-50.pdf\">M&amp;P BROAD PRO 50</a><br>3/8\" PE Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/MP-BroadPro-50.pdf\" target=\"_blank\">M&amp;P BROAD PRO 50</a><br>3/8\" PE Dielectric";
       $cab_desc2 = "M&amp;P BROAD PRO 50<br>3/8\" PE Dielectric";
 	}
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/MP-BroadPro-50.pdf\">M&amp;P BROAD PRO 50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/MP-BroadPro-50.pdf\" target=\"_blank\">M&amp;P BROAD PRO 50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "M&amp;P BROAD PRO 50<br>Exceeds Frequency Limit";
     }
   }
@@ -4253,13 +4334,13 @@ sub Cable {
     if ($frq_mhz <= 3000) {
       $loss_per_foot =  (0.3049 + 0.000751 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA78-50.pdf\">RFS HELIFLEX HCA78-50</a><br>7/8\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA78-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA78-50</a><br>7/8\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA78-50<br>7/8\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA78-50.pdf\">RFS HELIFLEX HCA78-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA78-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA78-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA78-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4267,13 +4348,13 @@ sub Cable {
     if ($frq_mhz <= 3000) {
       $loss_per_foot =  (0.2343 + 0.0005971 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA118-50.pdf\">RFS HELIFLEX HCA118-50</a><br>1-1/8\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA118-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA118-50</a><br>1-1/8\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA118-50<br>1-1/8\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA118-50.pdf\">RFS HELIFLEX HCA118-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA118-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA118-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA118-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4281,13 +4362,13 @@ sub Cable {
     if ($frq_mhz <= 3000) {
       $loss_per_foot =  (0.1645 + 0.0003985 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA158-50.pdf\">RFS HELIFLEX HCA158-50</a><br>1-5/8\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA158-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA158-50</a><br>1-5/8\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA158-50<br>1-5/8\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA158-50.pdf\">RFS HELIFLEX HCA158-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA158-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA158-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA158-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4295,13 +4376,13 @@ sub Cable {
     if ($frq_mhz <= 2300) {
       $loss_per_foot =  (0.1288 + 0.0004053 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA214-50.pdf\">RFS HELIFLEX HCA214-50</a><br>2-1/4\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA214-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA214-50</a><br>2-1/4\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA214-50<br>2-1/4\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA214-50.pdf\">RFS HELIFLEX HCA2148-50</a><br>Exceeds Frequency Limit";
+	  $cab_desc1 = "<a href=\"$pdfdir/HCA214-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA214-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA214-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4309,13 +4390,13 @@ sub Cable {
     if ($frq_mhz <= 1700) {
       $loss_per_foot =  (0.0792 + 0.0003667 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA300-50.pdf\">RFS HELIFLEX HCA300-50</a><br>3\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA300-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA300-50</a><br>3\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA300-50<br>3\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA300-50.pdf\">RFS HELIFLEX HCA300-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA300-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA300-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA300-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4323,13 +4404,13 @@ sub Cable {
     if ($frq_mhz <= 1000) {
       $loss_per_foot =  (0.05606 + 0.0003561 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA400-50.pdf\">RFS HELIFLEX HCA400-50</a><br>4\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA400-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA400-50</a><br>4\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA400-50<br>4\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA400-50.pdf\">RFS HELIFLEX HCA400-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA400-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA400-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA400-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4337,13 +4418,13 @@ sub Cable {
     if ($frq_mhz <= 1000) {
       $loss_per_foot =  (0.04487 + 0.0002695 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA495-50.pdf\">RFS HELIFLEX HCA495-50</a><br>5\" Air Dielectric";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA495-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA495-50</a><br>5\" Air Dielectric";
       $cab_desc2 = "RFS HELIFLEX HCA495-50<br>5\" Air Dielectric";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/HCA495-50.pdf\">RFS HELIFLEX HCA495-50</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/HCA495-50.pdf\" target=\"_blank\">RFS HELIFLEX HCA495-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS HELIFLEX HCA495-50<br>Exceeds Frequency Limit";
     }
   }
@@ -4351,13 +4432,13 @@ sub Cable {
     if ($frq_mhz <= 4200 && $frq_mhz >= 3100) {
       $loss_per_foot = (1.5089 - 0.0002136 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E38.pdf\">RFS FLEXWELL E38</a><br>Elliptical Waveguide, 3.1-4.2 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E38.pdf\" target=\"_blank\">RFS FLEXWELL E38</a><br>Elliptical Waveguide, 3.1-4.2 GHz";
       $cab_desc2 = "RFS FLEXWELL E38<br>Elliptical Waveguide, 3.1-4.2 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E38.pdf\">RFS FLEXWELL E38</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E38.pdf\" target=\"_blank\">RFS FLEXWELL E38</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E38<br>Exceeds Frequency Limit";
     }
   }
@@ -4365,13 +4446,13 @@ sub Cable {
     if ($frq_mhz <= 4200 && $frq_mhz >= 3100) {
       $loss_per_foot = (1.5089 - 0.0002136 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP38.pdf\">RFS FLEXWELL EP38</a><br>Elliptical Waveguide, 3.1-4.2 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP38.pdf\" target=\"_blank\">RFS FLEXWELL EP38</a><br>Elliptical Waveguide, 3.1-4.2 GHz";
       $cab_desc2 = "RFS FLEXWELL EP38<br>Elliptical Waveguide, 3.1-4.2 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP38.pdf\">RFS FLEXWELL EP38</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP38.pdf\" target=\"_blank\">RFS FLEXWELL EP38</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP38<br>Exceeds Frequency Limit";
     }
   }
@@ -4379,13 +4460,13 @@ sub Cable {
     if ($frq_mhz <= 5000 && $frq_mhz >= 4400) {
       $loss_per_foot = (1.1888 - 0.00002256 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/ES46.pdf\">RFS FLEXWELL ES46</a><br>Elliptical Waveguide, 4.4-5.0 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/ES46.pdf\" target=\"_blank\">RFS FLEXWELL ES46</a><br>Elliptical Waveguide, 4.4-5.0 GHz";
       $cab_desc2 = "RFS FLEXWELL ES46<br>Elliptical Waveguide, 4.4-5.0 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/ES46.pdf\">RFS FLEXWELL ES46</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/ES46.pdf\" target=\"_blank\">RFS FLEXWELL ES46</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL ES46<br>Exceeds Frequency Limit";
     }
   }
@@ -4393,13 +4474,13 @@ sub Cable {
     if ($frq_mhz <= 5000 && $frq_mhz >= 4400) {
       $loss_per_foot = (1.1888 - 0.00002256 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\">RFS FLEXWELL ESP46</a><br>Elliptical Waveguide, 4.4-5.0 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\" target=\"_blank\">RFS FLEXWELL ESP46</a><br>Elliptical Waveguide, 4.4-5.0 GHz";
       $cab_desc2 = "RFS FLEXWELL ESP46<br>Elliptical Waveguide, 4.4-5.0 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\">RFS FLEXWELL ES46</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\" target=\"_blank\">RFS FLEXWELL ES46</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL ESP46<br>Exceeds Frequency Limit";
     }
   }
@@ -4407,13 +4488,13 @@ sub Cable {
     if ($frq_mhz <= 6425 && $frq_mhz >= 5600) {
       $loss_per_foot = (1.9547 - 0.0001242 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E60.pdf\">RFS FLEXWELL E60</a><br>Elliptical Waveguide, 5.6-6.4 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E60.pdf\" target=\"_blank\">RFS FLEXWELL E60</a><br>Elliptical Waveguide, 5.6-6.4 GHz";
       $cab_desc2 = "RFS FLEXWELL E60<br>Elliptical Waveguide, 5.6-6.4 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-	  $cab_desc1 = "<a href=\"$pdfdir/E60.pdf\">RFS FLEXWELL E60</a><br>Exceeds Frequency Limit";
+	  $cab_desc1 = "<a href=\"$pdfdir/E60.pdf\" target=\"_blank\">RFS FLEXWELL E60</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E60<br>Exceeds Frequency Limit";
     }
   }
@@ -4421,13 +4502,13 @@ sub Cable {
     if ($frq_mhz <= 6425 && $frq_mhz >= 5600) {
       $loss_per_foot = (2.0029 - 0.0001325 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP60.pdf\">RFS FLEXWELL EP60</a><br>Elliptical Waveguide, 5.6-6.4 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP60.pdf\" target=\"_blank\">RFS FLEXWELL EP60</a><br>Elliptical Waveguide, 5.6-6.4 GHz";
       $cab_desc2 = "RFS FLEXWELL EP60<br>Elliptical Waveguide, 5.6-6.4 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP60.pdf\">RFS FLEXWELL EP60</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP60.pdf\" target=\"_blank\">RFS FLEXWELL EP60</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP60<br>Exceeds Frequency Limit";
     }
   }
@@ -4435,13 +4516,13 @@ sub Cable {
     if ($frq_mhz <= 7125 && $frq_mhz >= 5900) {
       $loss_per_foot = (2.4509 - 0.0001643 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E65.pdf\">RFS FLEXWELL E65</a><br>Elliptical Waveguide, 5.9-7.1 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E65.pdf\" target=\"_blank\">RFS FLEXWELL E65</a><br>Elliptical Waveguide, 5.9-7.1 GHz";
       $cab_desc2 = "RFS FLEXWELL E65<br>Elliptical Waveguide, 5.9-7.1 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E65.pdf\">RFS FLEXWELL E65</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E65.pdf\" target=\"_blank\">RFS FLEXWELL E65</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E65<br>Exceeds Frequency Limit";
     }
   }
@@ -4449,13 +4530,13 @@ sub Cable {
     if ($frq_mhz <= 7125 && $frq_mhz >= 5900) {
       $loss_per_foot = (2.4509 - 0.0001643 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP65.pdf\">RFS FLEXWELL EP65</a><br>Elliptical Waveguide, 5.9-7.1 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP65.pdf\" target=\"_blank\">RFS FLEXWELL EP65</a><br>Elliptical Waveguide, 5.9-7.1 GHz";
       $cab_desc2 = "RFS FLEXWELL EP65<br>Elliptical Waveguide, 5.9-7.1 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP65.pdf\">RFS FLEXWELL EP65</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP65.pdf\" target=\"_blank\">RFS FLEXWELL EP65</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP65<br>Exceeds Frequency Limit";
     }
   }
@@ -4463,13 +4544,13 @@ sub Cable {
     if ($frq_mhz <= 7800 && $frq_mhz >= 6400) {
       $loss_per_foot = (2.5967 - 0.0001489 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP70.pdf\">RFS FLEXWELL EP70</a><br>Elliptical Waveguide, 6.4-7.8 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP70.pdf\" target=\"_blank\">RFS FLEXWELL EP70</a><br>Elliptical Waveguide, 6.4-7.8 GHz";
       $cab_desc2 = "RFS FLEXWELL EP70<br>Elliptical Waveguide, 6.4-7.8 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP70.pdf\">RFS FLEXWELL EP70</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP70.pdf\" target=\"_blank\">RFS FLEXWELL EP70</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP70<br>Exceeds Frequency Limit";
     }
   }
@@ -4478,13 +4559,13 @@ sub Cable {
     if ($frq_mhz <= 8500 && $frq_mhz >= 7100) {
       $loss_per_foot = (2.746 - 0.0001239 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E78.pdf\">RFS FLEXWELL E78</a><br>Elliptical Waveguide, 7.1-8.5 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E78.pdf\" target=\"_blank\">RFS FLEXWELL E78</a><br>Elliptical Waveguide, 7.1-8.5 GHz";
       $cab_desc2 = "RFS FLEXWELL E78<br>Elliptical Waveguide, 7.1-8.5 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E78.pdf\">RFS FLEXWELL E78</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E78.pdf\" target=\"_blank\">RFS FLEXWELL E78</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E78<br>Exceeds Frequency Limit";
     }
   }
@@ -4492,13 +4573,13 @@ sub Cable {
     if ($frq_mhz <= 8500 && $frq_mhz >= 7100) {
       $loss_per_foot = (2.746 - 0.0001239 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP78.pdf\">RFS FLEXWELL EP78</a><br>Elliptical Waveguide, 7.1-8.5 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP78.pdf\" target=\"_blank\">RFS FLEXWELL EP78</a><br>Elliptical Waveguide, 7.1-8.5 GHz";
       $cab_desc2 = "RFS FLEXWELL EP78<br>Elliptical Waveguide, 7.1-8.5 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP78.pdf\">RFS FLEXWELL EP78</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP78.pdf\" target=\"_blank\">RFS FLEXWELL EP78</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP78<br>Exceeds Frequency Limit";
     }
   }
@@ -4506,13 +4587,13 @@ sub Cable {
     if ($frq_mhz <= 10000 && $frq_mhz >= 8500) {
       $loss_per_foot = (6.5049 - 0.0003982 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP100.pdf\">RFS FLEXWELL EP100</a><br>Elliptical Waveguide, 8.5-10.0 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP100.pdf\" target=\"_blank\">RFS FLEXWELL EP100</a><br>Elliptical Waveguide, 8.5-10.0 GHz";
       $cab_desc2 = "RFS FLEXWELL EP100<br>Elliptical Waveguide, 8.5-10.0 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP100.pdf\">RFS FLEXWELL EP100</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP100.pdf\" target=\"_blank\">RFS FLEXWELL EP100</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP100<br>Exceeds Frequency Limit";
     }
   }
@@ -4520,13 +4601,13 @@ sub Cable {
     if ($frq_mhz <= 11700 && $frq_mhz >= 10000) {
       $loss_per_foot = (4.0994 - 0.00012 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E105.pdf\">RFS FLEXWELL E105</a><br>Elliptical Waveguide, 10.0-11.7 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E105.pdf\" target=\"_blank\">RFS FLEXWELL E105</a><br>Elliptical Waveguide, 10.0-11.7 GHz";
       $cab_desc2 = "RFS FLEXWELL E105<br>Elliptical Waveguide, 10.0-11.7 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E105.pdf\">RFS FLEXWELL E105</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E105.pdf\" target=\"_blank\">RFS FLEXWELL E105</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E105<br>Exceeds Frequency Limit";
     }
   }
@@ -4534,13 +4615,13 @@ sub Cable {
     if ($frq_mhz <= 11700 && $frq_mhz >= 10000) {
       $loss_per_foot = (4.0994 - 0.00012 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP105.pdf\">RFS FLEXWELL EP105</a><br>Elliptical Waveguide, 10.0-11.7 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP105.pdf\" target=\"_blank\">RFS FLEXWELL EP105</a><br>Elliptical Waveguide, 10.0-11.7 GHz";
       $cab_desc2 = "RFS FLEXWELL EP105<br>Elliptical Waveguide, 10.0-11.7 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP105.pdf\">RFS FLEXWELL EP105</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP105.pdf\" target=\"_blank\">RFS FLEXWELL EP105</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP105<br>Exceeds Frequency Limit";
     }
   }
@@ -4548,13 +4629,13 @@ sub Cable {
     if ($frq_mhz <= 13300 && $frq_mhz >= 10700) {
       $loss_per_foot = (5.5306 - 0.0001649 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E130.pdf\">RFS FLEXWELL E130</a><br>Elliptical Waveguide, 10.7-13.3 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E130.pdf\" target=\"_blank\">RFS FLEXWELL E130</a><br>Elliptical Waveguide, 10.7-13.3 GHz";
       $cab_desc2 = "RFS FLEXWELL E130<br>Elliptical Waveguide, 10.7-13.3 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E130.pdf\">RFS FLEXWELL E130</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E130.pdf\" target=\"_blank\">RFS FLEXWELL E130</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E130<br>Exceeds Frequency Limit";
     }
   }
@@ -4562,13 +4643,13 @@ sub Cable {
     if ($frq_mhz <= 13300 && $frq_mhz >= 10700) {
       $loss_per_foot = (5.5306 - 0.0001649 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP130.pdf\">RFS FLEXWELL EP130</a><br>Elliptical Waveguide, 10.7-13.3 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP130.pdf\" target=\"_blank\">RFS FLEXWELL EP130</a><br>Elliptical Waveguide, 10.7-13.3 GHz";
       $cab_desc2 = "RFS FLEXWELL EP130<br>Elliptical Waveguide, 10.7-13.3 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP130.pdf\">RFS FLEXWELL EP130</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP130.pdf\" target=\"_blank\">RFS FLEXWELL EP130</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP130<br>Exceeds Frequency Limit";
     }
   }
@@ -4576,13 +4657,13 @@ sub Cable {
     if ($frq_mhz <= 15400 && $frq_mhz >= 13400) {
       $loss_per_foot = (6.3048 - 0.0001409 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E150.pdf\">RFS FLEXWELL E150</a><br>Elliptical Waveguide, 13.4-15.4 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E150.pdf\" target=\"_blank\">RFS FLEXWELL E150</a><br>Elliptical Waveguide, 13.4-15.4 GHz";
       $cab_desc2 = "RFS FLEXWELL E150<br>Elliptical Waveguide, 13.4-15.4 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E150.pdf\">RFS FLEXWELL E150</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E150.pdf\" target=\"_blank\">RFS FLEXWELL E150</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E150<br>Exceeds Frequency Limit";
     }
   }
@@ -4590,13 +4671,13 @@ sub Cable {
     if ($frq_mhz <= 15400 && $frq_mhz >= 13400) {
       $loss_per_foot = (6.3048 - 0.0001409 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP150.pdf\">RFS FLEXWELL EP150</a><br>Elliptical Waveguide, 13.4-15.4 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP150.pdf\" target=\"_blank\">RFS FLEXWELL EP150</a><br>Elliptical Waveguide, 13.4-15.4 GHz";
       $cab_desc2 = "RFS FLEXWELL EP150<br>Elliptical Waveguide, 13.4-15.4 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP150.pdf\">RFS FLEXWELL EP150</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP150.pdf\" target=\"_blank\">RFS FLEXWELL EP150</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP150<br>Exceeds Frequency Limit";
     }
   }
@@ -4604,13 +4685,13 @@ sub Cable {
     if ($frq_mhz <= 19700 && $frq_mhz >= 17300) {
       $loss_per_foot = (9.1257 - 0.0001725 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E185.pdf\">RFS FLEXWELL E185</a><br>Elliptical Waveguide, 17.3-19.7 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E185.pdf\" target=\"_blank\">RFS FLEXWELL E185</a><br>Elliptical Waveguide, 17.3-19.7 GHz";
       $cab_desc2 = "RFS FLEXWELL E185<br>Elliptical Waveguide, 17.3-19.7 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E185.pdf\">RFS FLEXWELL E185</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E185.pdf\" target=\"_blank\">RFS FLEXWELL E185</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E185<br>Exceeds Frequency Limit";
     }
   }
@@ -4618,13 +4699,13 @@ sub Cable {
     if ($frq_mhz <= 19700 && $frq_mhz >= 17300) {
       $loss_per_foot = (9.1257 - 0.0001725 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP185.pdf\">RFS FLEXWELL EP185</a><br>Elliptical Waveguide, 17.3-19.7 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/EP185.pdf\" target=\"_blank\">RFS FLEXWELL EP185</a><br>Elliptical Waveguide, 17.3-19.7 GHz";
       $cab_desc2 = "RFS FLEXWELL EP185<br>Elliptical Waveguide, 17.3-19.7 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EP185.pdf\">RFS FLEXWELL EP185</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EP185.pdf\" target=\"_blank\">RFS FLEXWELL EP185</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL EP185<br>Exceeds Frequency Limit";
     }
   }
@@ -4632,13 +4713,13 @@ sub Cable {
     if ($frq_mhz <= 23600 && $frq_mhz >= 21200) {
       $loss_per_foot = (10.5428 - 0.00008492 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E220.pdf\">RFS FLEXWELL E220</a><br>Elliptical Waveguide, 21.2-23.6 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E220.pdf\" target=\"_blank\">RFS FLEXWELL E220</a><br>Elliptical Waveguide, 21.2-23.6 GHz";
       $cab_desc2 = "RFS FLEXWELL E220<br>Elliptical Waveguide, 21.2-23.6 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E220.pdf\">RFS FLEXWELL E220</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E220.pdf\" target=\"_blank\">RFS FLEXWELL E220</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E220<br>Exceeds Frequency Limit";
     }
   }
@@ -4646,13 +4727,13 @@ sub Cable {
     if ($frq_mhz <= 26500 && $frq_mhz >= 24200) {
       $loss_per_foot = (13.944 - 0.0001594 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E250.pdf\">RFS FLEXWELL E250</a><br>Elliptical Waveguide, 24.2-26.5 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E250.pdf\" target=\"_blank\">RFS FLEXWELL E250</a><br>Elliptical Waveguide, 24.2-26.5 GHz";
       $cab_desc2 = "RFS FLEXWELL E250<br>Elliptical Waveguide, 24.2-26.5 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E250.pdf\">RFS FLEXWELL E250</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E250.pdf\" target=\"_blank\">RFS FLEXWELL E250</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E250<br>Exceeds Frequency Limit";
     }
   }
@@ -4660,13 +4741,13 @@ sub Cable {
     if ($frq_mhz <= 33400 && $frq_mhz >= 27500) {
       $loss_per_foot = (24.9143 - 0.0003569 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E300.pdf\">RFS FLEXWELL E300</a><br>Elliptical Waveguide, 27.5-33.4 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E300.pdf\" target=\"_blank\">RFS FLEXWELL E300</a><br>Elliptical Waveguide, 27.5-33.4 GHz";
       $cab_desc2 = "RFS FLEXWELL E300<br>Elliptical Waveguide, 27.5-33.4 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E300.pdf\">RFS FLEXWELL E300</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E300.pdf\" target=\"_blank\">RFS FLEXWELL E300</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E300<br>Exceeds Frequency Limit";
     }
   }
@@ -4674,13 +4755,13 @@ sub Cable {
     if ($frq_mhz <= 39500 && $frq_mhz >= 37000) {
       $loss_per_foot = (27.2057 - 0.0002269 * $frq_mhz) / 100;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E380.pdf\">RFS FLEXWELL E380</a><br>Elliptical Waveguide, 37.0-39.5 GHz";
+      $cab_desc1 = "<a href=\"$pdfdir/E380.pdf\" target=\"_blank\">RFS FLEXWELL E380</a><br>Elliptical Waveguide, 37.0-39.5 GHz";
       $cab_desc2 = "RFS FLEXWELL E380<br>Elliptical Waveguide, 37.0-39.5 GHz";
     }
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/E380.pdf\">RFS FLEXWELL E380</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/E380.pdf\" target=\"_blank\">RFS FLEXWELL E380</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL E380<br>Exceeds Frequency Limit";
     }
   }
@@ -4692,10 +4773,13 @@ sub Cable {
 	$cab_desc2 = "Crap RG-8<br>Stuff I found at a hamfest";
   }
   elsif ($val eq "Other") {
-    if ($val2 == 0) {
+    if (!defined $val2 || $val2 eq "") {
       $val2 = 1; 
 	  $val1 = "feet";
-  }
+    }
+
+  $val1 = (defined $val1 && $val1 eq "meters") ? "meters" : "feet";
+
   if ($val1 eq "meters") {
     $loss_per_meter = $val2 / 100;
     $loss_per_foot = $loss_per_meter / 3.2808399;
@@ -5520,6 +5604,8 @@ if ($do_div eq "yes") {
   else {
     $div_tfm_itm_rain = sprintf "%.2f", ($BER_dbm - $rx_div_pwr_itm_rain) * -1;
   }
+   $div_tfm_color      = ($div_tfm_itm      <= 0) ? "red" : "blue";
+   $div_tfm_color_rain = ($div_tfm_itm_rain <= 0) ? "red" : "blue";
 }
 else {
   $div_tfm_itm        = "Not Applicable";
@@ -5616,10 +5702,11 @@ if ($obj_nodiv_fs_per_two > 100) {
   $obj_nodiv_fs_per_two = 99.9999999999;
 }
 
-$obj_nodiv_fs_cfm = abs(log10(($obj_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj_nodiv_fs_cfm = sprintf "%.2f", $obj_nodiv_fs_cfm;
-$obj_nodiv_fs_cfm_two = abs(log10(($obj_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj_nodiv_fs_cfm_two = sprintf "%.2f", $obj_nodiv_fs_cfm_two;
+my $cfm_tmp;
+$cfm_tmp = -10 * log10($obj_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj_nodiv_fs_cfm = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
+$cfm_tmp = -10 * log10($obj_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj_nodiv_fs_cfm_two = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
 
 # Bell System long-haul one-way outage objective, SES/year
 #$obj1_nodiv_fs = 1600 * ($dist_mi / 2000);
@@ -5645,10 +5732,10 @@ if ($obj1_nodiv_fs_per_two > 100) {
   $obj1_nodiv_fs_per_two = 99.9999999999;
 }
 
-$obj1_nodiv_fs_cfm = abs(log10(($obj1_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj1_nodiv_fs_cfm = sprintf "%.2f", $obj1_nodiv_fs_cfm;
-$obj1_nodiv_fs_cfm_two = abs(log10(($obj1_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj1_nodiv_fs_cfm_two = sprintf "%.2f", $obj1_nodiv_fs_cfm_two;
+$cfm_tmp = -10 * log10($obj1_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj1_nodiv_fs_cfm = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
+$cfm_tmp = -10 * log10($obj1_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj1_nodiv_fs_cfm_two = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
 
 # ITU-R high-grade reference one-way outage objective, SES/year
 $obj2_nodiv_fs = ((0.00054 * ($dist_km / 2500)) * 2680000) * 3 * ($vig_temp_f / 50);
@@ -5665,17 +5752,17 @@ if ($obj2_nodiv_fs_per > 100) {
 }
 
 if ($obj2_nodiv_fs_per_two <= 0) {
-  $obj_nodiv_fs_per_two = 0.00000000000;
+  $obj2_nodiv_fs_per_two = 0.00000000000;
 }
 
 if ($obj2_nodiv_fs_per_two > 100) {
   $obj2_nodiv_fs_per_two = 99.9999999999;
 }
 
-$obj2_nodiv_fs_cfm = abs(log10(($obj2_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj2_nodiv_fs_cfm = sprintf "%.2f", $obj2_nodiv_fs_cfm;
-$obj2_nodiv_fs_cfm_two = abs(log10(($obj2_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)))) * 10);
-$obj2_nodiv_fs_cfm_two = sprintf "%.2f", $obj2_nodiv_fs_cfm_two;
+$cfm_tmp = -10 * log10($obj2_nodiv_fs / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj2_nodiv_fs_cfm = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
+$cfm_tmp = -10 * log10($obj2_nodiv_fs_two / (0.4 * $cli_vig * $frq_ghz * $vig_temp_f * ($dist_mi ** 3)));
+$obj2_nodiv_fs_cfm_two = sprintf "%.2f", ($cfm_tmp < 0 ? 0 : $cfm_tmp);
 
 # Annual outage, SES/yr, assume an approx 3 month fade season 
 $SES_nodiv_fs_mo = $Und_nodiv_fs * 2680000; # SES per month (2680000 seconds)
@@ -5861,14 +5948,14 @@ $SES_nodiv_itm_per_rain = sprintf "%.10f", $SES_nodiv_itm_per_rain;
 
 ## Impossible Links
 #
-if ($tfm_itm <= 0) {
+if ($cmp_itm <= 0) {
   $SES_nodiv_itm_yr = sprintf "%.2f", 31557600;
   $SES_nodiv_itm_per = sprintf "%.10f", 0;
   $worst_nodiv_itm_yr = "365.25";
   $worst_nodiv_itm_yr_val = "days";
 }
 
-if ($tfm_itm_rain <= 0) {
+if ($cmp_itm_rain <= 0) {
   $SES_nodiv_itm_yr_rain = sprintf "%.2f", 31557600;
   $SES_nodiv_itm_per_rain = sprintf "%.10f", 0;
   $worst_nodiv_itm_yr_rain = "365.25";
@@ -6072,9 +6159,9 @@ elsif ($frq_ghz_div > 2.0) {
 
     $Und_nodiv_itm = $cli_vig * ($frq_ghz / 4) * (10 ** -5) * ($dist_mi ** 3) * 10 ** -($cmp_itm / 10);
     $Und_frq_div_itm = $Und_nodiv_itm / $Ifd_itm;
-    $SES_frq_div_itm_per = 100 * (1 - $Und_frq_div_itm);
     $SES_frq_div_mo_itm = $Und_frq_div_itm * 2680000; # SES per month (2680000 seconds)
     $SES_frq_div_yr_itm =  $SES_frq_div_mo_itm * 3 * ($vig_temp_f / 50); # SES per year over a 3-month fade season
+    $SES_frq_div_itm_per = 100 - (100 * ($SES_frq_div_yr_itm / 31557600));
 
 	if ($SES_frq_div_itm_per <= 0) {
       $SES_frq_div_itm_per = sprintf "%.10f", 0.0;
@@ -6128,9 +6215,9 @@ elsif ($frq_ghz_div > 2.0) {
 
     $Und_nodiv_itm_rain = $cli_vig * ($frq_ghz / 4) * (10 ** -5) * ($dist_mi ** 3) * 10 ** -($cmp_itm_rain / 10);
     $Und_frq_div_itm_rain = $Und_nodiv_itm_rain / $Ifd_itm_rain;
-    $SES_frq_div_itm_per_rain = 100 * (1 - $Und_frq_div_itm_rain);
     $SES_frq_div_mo_itm_rain = $Und_frq_div_itm_rain * 2680000; # SES per month (2680000 seconds)
     $SES_frq_div_yr_itm_rain =  $SES_frq_div_mo_itm_rain * 3 * ($vig_temp_f / 50); # SES per year over a 3-month fade season
+    $SES_frq_div_itm_per_rain = 100 - (100 * ($SES_frq_div_yr_itm_rain / 31557600));
 
     if ($SES_frq_div_itm_per_rain <= 0) {
       $SES_frq_div_itm_per_rain = sprintf "%.10f", 0.0;
@@ -6205,10 +6292,10 @@ if ($do_frq_div eq "yes") {
     if ($Ihd_itm > 1) {
 
       $Und_hyb_div_itm = $Und_nodiv_itm / $Ihd_itm;
-      $SES_hyb_div_itm_per = 100 * (1 - $Und_hyb_div_itm);
       $SES_hyb_div_mo_itm = $Und_hyb_div_itm * 2680000; # SES per month (2680000 seconds)
       $SES_hyb_div_yr_itm = $SES_hyb_div_mo_itm * 3 * ($vig_temp_f / 50); # SES per year over a 3-month fade season
-  
+      $SES_hyb_div_itm_per = 100 - (100 * ($SES_hyb_div_yr_itm / 31557600));
+
 	  if ($SES_hyb_div_itm_per < 0) {
         $SES_hyb_div_itm_per = sprintf "%.10f", 0.0;
 		$SES_hyb_div_yr_itm = 31557600;
@@ -6617,7 +6704,7 @@ if ($k_str eq "Infinity") {
 }
 else {
   if ($tx_ant_ht_ft >= $rx_ant_ht_ft) {
-    $X = $rx_ant_ht_ft / ($dist_mi ** 2);
+	$X = $tx_ant_ht_ft / ($dist_mi ** 2);
     $Y = $rx_ant_ht_ft / ($dist_mi ** 2);
     $grazing_k      = sprintf "%.2f", 1 / (1.5 * ($X + $Y + 2 * sqrt($X * $Y)));
     $grazing_dis    = (1 / (1 + sqrt($Y / $X))) * $dist_mi;
@@ -6731,8 +6818,8 @@ $diff_loss = sprintf "%.2f", ($raw_diff > 0 ? $raw_diff : 0);
 
 ## Ideal Fade Margin
 #
-$min_fade = log10(((0.9995 - 1) / (-2.5 * 2 * $cli_vig * $frq_ghz * ($dist_mi ** 3) * (10 ** -6)))) * -10;
-$min_fade = sprintf "%.2f", abs($min_fade);
+my $min_fade_raw = log10(((0.9995 - 1) / (-2.5 * 2 * $cli_vig * $frq_ghz * ($dist_mi ** 3) * (10 ** -6)))) * -10;
+$min_fade = sprintf "%.2f", ($min_fade_raw < 0 ? 0 : $min_fade_raw);
 
 ## Amplitude Dispersion Fading
 # 
@@ -6899,9 +6986,7 @@ $upfade = sprintf "%.2f", (10 * log10($dist_mi)) - (0.03 * $dist_mi);
 #
 $time_delay = sprintf "%.2f", 0.7 * ($dist_km / 50) ** 1.3; # nanoseconds
 
-print "<script>document.getElementById('status_msg').textContent='Analyzing NLCD Land Cover & Generating PDF Report...';</script>
-";
-&flush(STDOUT);
+print "<script>document.getElementById('status_msg').textContent='Analyzing NLCD Land Cover & Generating PDF Report...';</script>";
 
 ## National Land Cover Map - Experimental / Requires 'ptelev' and NLCD 2021 data from the FCC's TVStudy program
 #
@@ -7033,6 +7118,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
     }
     else {
       $color = "0xE1CDCE"; # Developed, Open Space
+	  $land  = "Developed, Open Space" if $land eq "";
     }
    
     $dist = sprintf "%.6f", $dist;
@@ -7248,6 +7334,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 
   open(F1, ">", "lulc2.gp") or die "Can't open lulc2.gp: $!\n";
   open(F2, "<", "lulc1.gp") or die "Can't open lulc1.gp: $!\n";
+    my $max_lulc_elev = 0;
     while (<F2>) {
       chomp;
       ($dist, $elev, $land) = split '\t';
@@ -7320,6 +7407,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 
 	  $dist = sprintf "%.6f", $dist;
 	  $elev = sprintf "%.6f", $elev;
+	  $max_lulc_elev = $elev if $elev > $max_lulc_elev;
 	  print F1 "$dist\t$elev\t$land\n";
     }
   if ($do_template eq "yes" && open(my $lfh, "<", "lulc2.gp")) {
@@ -7360,7 +7448,9 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 	print F "set mytics 10\n";
 	print F "set tics out\n";
     print F "set tics scale 2, 1\n";
-	print F "set yrange [($min_elev - 15) to ($ymax + 20)]\n";
+	#print F "set yrange [($min_elev - 15) to ($ymax + 20)]\n";
+	my $lulc_ymax = ($do_template eq "yes" && $max_lulc_elev > $ymax) ? $max_lulc_elev : $ymax;
+	print F "set yrange [($min_elev - 15) to ($lulc_ymax + 20)]\n";
 	print F "set xrange [0.0 to $dist_mi]\n";
 	print F "set encoding utf8\n";
 	print F "set label 1 '\\U+1F985'\n"; # eagle
@@ -7463,7 +7553,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 	}
   close F;
 
-  &System($args = "$gnuplot splat3.gp >/dev/null 2>&1");
+  &System("$gnuplot splat3.gp >/dev/null 2>&1");
 
   # Get TX & RX Site Land Cover
   chomp($tx_land = `lib/ptelev 15 $LULC_LAT1 $LULC_LON1 2021`);
@@ -7928,8 +8018,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
       $tx_land_loss = sprintf "%.2f", 0;
     }
   }}
-# Not in the United States
-else {
+elsif ($country_tx ne "United States") {
   $graze_land   = "N/A";
   $tx_land      = "N/A";
   $rx_land      = "N/A";
@@ -8316,7 +8405,6 @@ if (-f "LULCProfile1-ref.png") {
          "LULCProfile1-ref.png");
   }
 }
-
 ############################################################################################
 ## Print Output HTML
 #
@@ -8751,7 +8839,10 @@ if ($has_lidar && -s "lidar_profile.tsv" && open(my $slfh, "<", "lidar_profile.t
 }
 
 my $worst_k23_diff_db = ($has_lidar && $p526_lidar_k23_db > $p526_terr_k23_db) ? $p526_lidar_k23_db : $p526_terr_k23_db;
-my $sub_rem_fm        = sprintf "%.2f", ($cmp_itm - $worst_k23_diff_db);
+my $norm_diff_db      = ($has_lidar && $p526_lidar_db     > $p526_terr_db)     ? $p526_lidar_db     : $p526_terr_db;
+my $sub_diff_penalty  = ($worst_k23_diff_db > $norm_diff_db) ? ($worst_k23_diff_db - $norm_diff_db) : 0.0;
+my $sub_rem_fm        = sprintf "%.2f", ($cmp_itm - $sub_diff_penalty);
+
 my $fmt_sub_clr = sub {
   my ($pct, $mi) = @_;
   return "N/A" unless $pct < 9999;
@@ -9251,6 +9342,7 @@ KML
     my $jtx = $js_esc->($tx_name);
     my $jrx = $js_esc->($rx_name);
     my $jpr = $js_esc->($project || "$tx_name to $rx_name");
+    my $jbw = $js_esc->($dir_bw_note);
 
     if (open(my $vh, ">", "DirMap_viewer.html")) {
       print $vh <<"HTML";
@@ -9276,7 +9368,7 @@ KML
 </head>
 <body>
 <div id="hdr">
-  <b>$jpr</b> &mdash; $jtx Directional Rx Power ($frq_mhz MHz, Az: $AZSP&deg;, $dir_bw_note)<br>
+  <b>$jpr</b> &mdash; $jtx Directional Rx Power ($frq_mhz MHz, Az: $AZSP&deg;, $jbw)<br>
   <label>RF Opacity: <input id="op" type="range" min="0" max="100" value="65" style="vertical-align:middle"> <span id="opv">65%</span></label>
   <a class="btn" href="DirMap.kml" download>Download KML</a> $kmz_btn
  <button class="btn" id="savejpg" type="button">Save JPEG</button>
@@ -9414,7 +9506,7 @@ $dir_path_js
       }
 
       // 5. Draw clean title strip (top-left)
-      var titleText = '$jpr — $jtx Directional Rx Power ($frq_mhz MHz, Az: $AZSP°, $dir_bw_note)';
+	  var titleText = '$jpr — $jtx Directional Rx Power ($frq_mhz MHz, Az: $AZSP°, $jbw)';
       ctx.font = 'bold 14px Helvetica, Arial, sans-serif';
       var tw = Math.min(ctx.measureText(titleText).width + 24, w - 28);
       ctx.fillStyle = 'rgba(255,255,255,0.92)';
@@ -9499,7 +9591,7 @@ HTML
   my $jtx = $js_esc->($tx_name);
   my $jrx = $js_esc->($rx_name);
   my $jpr = $js_esc->($project || "$tx_name to $rx_name");
-
+  
   my ($refl_kml, $refl_js) = ("", "");
   if (defined $refl_best && defined $refl_best->{d1}) {
     my ($rlat, $rlonw) = _direct_point($LAT1, -$LON1_geo, $refl_best->{d1} * 1.609344, $AZSP);
@@ -9724,6 +9816,20 @@ HTML
 
 ## Print File HTML
 #
+my $h_project      = html_esc($project);
+my $h_tx_notes     = html_esc($tx_notes);
+my $h_rx_notes     = html_esc($rx_notes);
+my $h_tx_ant_notes = html_esc($tx_ant_notes);
+my $h_rx_ant_notes = html_esc($rx_ant_notes);
+my $h_country_tx   = html_esc($country_tx);
+my $h_state_tx     = html_esc($state_tx);
+my $h_city_tx      = html_esc($city_tx);
+my $h_country_rx   = html_esc($country_rx);
+my $h_state_rx     = html_esc($state_rx);
+my $h_city_rx      = html_esc($city_rx);
+my $h_tx_land      = html_esc($tx_land);
+my $h_rx_land      = html_esc($rx_land);
+
 open(F, ">", "index1.html") or die "Can't open index1.html: $!\n" ;
 print F "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n";
 print F "<html><head>\n";
@@ -9731,7 +9837,7 @@ print F "<title>Path Analysis Results</title>\n";
 print F "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
 print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
 print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-print F "<center><table border=\"2\" cellpadding=\"5\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
+print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
 print F "<center>\n";
 print F "<p><img src=\"TerrainProfile1.png\" height=\"480\" width=\"640\"></p>\n";
 
@@ -9774,7 +9880,7 @@ if (-f "LiDARProfile1.png") {
          "LiDARProfile1.png");
   }
   else {
-     system("/usr/bin/convert", "LiDARProfile1.png",
+    system("/usr/bin/convert", "LiDARProfile1.png",
          "-pointsize", "40", "-gravity", "center", "-fill", "rgba(0,0,0,0.1)", "-annotate", "+50+50", "GBPPR",
          "LiDARProfile1.png");
   }
@@ -9790,6 +9896,7 @@ if ($do_div eq "yes") {
 }
 
 print F "</center></font></body></html>\n";
+close F;
 
 open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\n";
@@ -9797,8 +9904,8 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
 
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
-  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Link Budget Summary: $project</b></font></td></tr>\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
+  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Link Budget Summary: $h_project</b></font></td></tr>\n";
   print F "<tr><td align=\"right\" width=\"45%\"><b>Path Distance &amp; True Bearings</b></td><td><font color=\"blue\">$dist_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$dist_km</font> km)<br>$tx_name --&gt; $rx_name: <font color=\"blue\">$AZSP</font>&deg; / $rx_name --&gt; $tx_name: <font color=\"blue\">$AZLP</font>&deg;</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Worst-Case Terrain Fresnel Clearance</b></td><td><font color=\"$min_fres_color\">$min_fres_str</font> at <font color=\"blue\">$min_fres_at</font>&nbsp;&nbsp;(<font color=\"$min_fres_color\">$min_fres_stat</font>)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Worst-Case Terrain Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
@@ -9821,21 +9928,21 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Dual-Pol Rain XPD (ITU-R P.530)</b></td><td>$xpd_html</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Annual Multipath Reliability (ITWOM)</b></td><td><font color=\"blue\">$SES_nodiv_itm_per%</font> (<font color=\"blue\">$worst_nodiv_itm_yr $worst_nodiv_itm_yr_val</font>/yr outage) &bull; Rain: <font color=\"blue\">$SES_nodiv_itm_per_rain%</font></td></tr>\n";
   print F "</table><br>\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"7\"><font size=\"4\"><b>ACM (Adaptive Coding &amp; Modulation) Step-Down Estimate</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b>Modulation Tier</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rel. Rate</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Threshold</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Comp. FM</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Vigants Avail.</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>ITU-R P.530</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rain Avail.</b></td></tr>\n";
   print F $acm_pdf_rows;
   print F "</table><br>\n";
 
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
-  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Path Profile Report: $project</b></font></td></tr>\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
+  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Path Profile Report: $h_project</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Site Equipment Notes</b></td><td><font color=\"blue\">$tx_notes</font></td><td><font color=\"blue\">$rx_notes</font></td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Site Equipment Notes</b></td><td><font color=\"blue\">$h_tx_notes</font></td><td><font color=\"blue\">$rx_notes</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Latitude</b></td><td><font color=\"blue\">$LAT1_D</font>&deg; <font color=\"blue\">$LAT1_M</font>' <font color=\"blue\">$LAT1_S</font>&quot; $LAT1_val&nbsp;&nbsp;(<font color=\"blue\">$LAT1</font>&deg;)</td><td><font color=\"blue\">$LAT2_D</font>&deg; <font color=\"blue\">$LAT2_M</font>' <font color=\"blue\">$LAT2_S</font>&quot; $LAT2_val&nbsp;&nbsp;(<font color=\"blue\">$LAT2</font>&deg;)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Longitude</b></td><td><font color=\"blue\">$LON1_D</font>&deg; <font color=\"blue\">$LON1_M</font>' <font color=\"blue\">$LON1_S</font>&quot; $LON1_val&nbsp;&nbsp;(<font color=\"blue\">$LON1_geo</font>&deg;)</td><td><font color=\"blue\">$LON2_D</font>&deg; <font color=\"blue\">$LON2_M</font>' <font color=\"blue\">$LON2_S</font>&quot; $LON2_val&nbsp;&nbsp;(<font color=\"blue\">$LON2_geo</font>&deg;)</td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Land Cover</b></td><td><font color=\"blue\">$tx_land</font></td><td><font color=\"blue\">$rx_land</font></td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Land Cover</b></td><td><font color=\"blue\">$h_tx_land</font></td><td><font color=\"blue\">$rx_land</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Local Ground Elevation (AMSL)</b></td><td><font color=\"blue\">$tx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_elv_m</font> meters)</td><td><font color=\"blue\">$rx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_elv_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna Height (Center-of-Radiation)</b></td><td><font color=\"blue\">$tx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_m</font> meters)</td></tr>\n";
@@ -9852,7 +9959,7 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Transmission Line Miscellaneous Loss</b></td><td><font color=\"blue\">$tx_misc_cab_loss</font> dB</td><td><font color=\"blue\">$rx_misc_cab_loss</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Total Transmission Line Loss</b></td><td><font color=\"blue\">$tx_total_cable_loss</font> dB</td><td><font color=\"blue\">$rx_total_cable_loss</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Miscellaneous Gain</b></td><td><font color=\"blue\">$tx_misc_gain</font> dB</td><td><font color=\"blue\">$rx_misc_gain</font> dB</td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Antenna Model / Notes</b></td><td><font color=\"blue\">$tx_ant_notes</font></td><td><font color=\"blue\">$rx_ant_notes</font></td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Antenna Model / Notes</b></td><td><font color=\"blue\">$h_tx_ant_notes</font></td><td><font color=\"blue\">$rx_ant_notes</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna Gain</b></td><td><font color=\"blue\">$tx_ant_gain_dbi</font> dBi<br>Radome Loss: <font color=\"blue\">$tx_ant_gain_radome</font> dB</td><td><font color=\"blue\">$rx_ant_gain_dbi</font> dBi<br>Radome Loss: <font color=\"blue\">$rx_ant_gain_radome</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna Mechanical Tilt</b></td><td><font color=\"blue\">$tilt_tr</font>&deg;</td><td><font color=\"blue\">$tilt_rt</font>&deg;</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna (Parabolic) 3 dB Beamwidth</b></td><td><font color=\"blue\">$tx_ant_bw</font>&deg;</td><td><font color=\"blue\">$rx_ant_bw</font>&deg;</td></tr>\n";
@@ -9864,9 +9971,9 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Wavelength</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$wav_in</font> inches&nbsp;&nbsp;(<font color=\"blue\">$wav_cm</font> cm)&nbsp;&nbsp;(<font color=\"blue\">$wav_ft</font> feet)&nbsp;&nbsp;(<font color=\"blue\">$wav_m</font> m)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Effective Isotropic Radiated Power</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$eirp</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$eirp_dbw</font> dBW)&nbsp;&nbsp;(<font color=\"blue\">$eirp_dbk</font> dBk)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Effective Isotropic Radiated Power</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$eirp_mw</font> mW&nbsp;&nbsp;(<font color=\"blue\">$eirp_w</font> W)&nbsp;&nbsp;(<font color=\"blue\">$eirp_kw</font> kW)</td></tr>\n";
-  print F "</table><br><br><br><br><br><br><br><br><br><br><br><br><br>\n";
-
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "</table>\n<!-- PAGE BREAK -->\n";
+  
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Terrain &amp; Atmospheric Conditions</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\" colspan=\"3\"><b><i>Specifications</i></b></td></tr>\n";
   if ($check3 eq "no") {
@@ -9893,12 +10000,12 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Longley-Rice Situation Variability</b></td><td colspan=\"2\"><font color=\"blue\">$sit</font>% Confidence</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Longley-Rice Time Variability</b></td><td colspan=\"2\"><font color=\"blue\">$time</font>% Reliability</td></tr>\n";
   print F "</table><br><br>\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Terrain Plotting Parameters</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Region for Terrain Plotting</b></td><td><font color=\"blue\">$city_tx</font>, <font color=\"blue\">$state_tx</font><br>(<font color=\"blue\">$country_tx</font>)</td><td><font color=\"blue\">$city_rx</font>, <font color=\"blue\">$state_rx</font><br>(<font color=\"blue\">$country_rx</font>)</td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Region for Terrain Plotting</b></td><td><font color=\"blue\">$h_city_tx</font>, <font color=\"blue\">$h_state_tx</font><br>(<font color=\"blue\">$h_country_tx</font>)</td><td><font color=\"blue\">$h_city_rx</font>, <font color=\"blue\">$h_state_rx</font><br>(<font color=\"blue\">$h_country_rx</font>)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Distance to the Radio Horizon</b></td><td><font color=\"blue\">$tx_rad_hor_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$tx_rad_hor_km</font> km)</td><td><font color=\"blue\">$rx_rad_hor_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$rx_rad_hor_km</font> km)</tr>\n";
   print F "<tr><td align=\"right\"><b>Path Minimum Elevation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$min_elev_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$min_elev_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Path Average Elevation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$avg_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$avg_ht_m</font> meters)</td></tr>\n";
@@ -9908,8 +10015,9 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Additional Ground Clutter</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$gc_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$gc_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Ideal Distance With These Antenna Heights</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$distance_max_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$distance_max_km</font> km)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Total Path Distance</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$dist_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$dist_km</font> km)</td></tr>\n";
-  print F "</table><br><br><br><br><br><br><br><br><br><br><br>\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "</table>\n<!-- PAGE BREAK -->\n";
+
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Free-Space, ITM, Atmospheric, Rain, Misc. Losses</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
@@ -9941,13 +10049,13 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>(Primary Path)&nbsp;&nbsp;ITWOMv3 + Atmospheric + Misc. Losses</b></td><td><font color=\"blue\">$itm_pl</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$itm_pl_rain</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>(Diversity Path)&nbsp;&nbsp;ITWOMv3 + Atmospheric + Misc. Losses</b></td><td><font color=\"blue\">$div_itm_pl</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$div_itm_pl_rain</font> dB</td></tr>\n";
   print F "</table><br><br>\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Calculated Fade Margins</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Receiver Threshold</b></td><td></td><td><font color=\"blue\">$BER_dbm</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$BER_uvolt</font> &micro;V)&nbsp;&nbsp;&nbsp;&nbsp;($BER_crit)</td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Dispersive Fade Margin</b></td><td>&nbsp;</td><td><font color=\"blue\">$dfm_fs</font> dB</td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Dispersive Fade Margin</b></td><td></td><td><font color=\"blue\">$dfm_fs</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>External Interference Fade Margin</b></td><td></td><td><font color=\"blue\">$eifm_fs</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Adjacent Channel Interference Fade Margin</b></td><td></td><td><font color=\"blue\">$aifm_fs</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Minimum Composite Fade Margin for This Climate</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$min_fade</font> dB</td></tr>\n";
@@ -9963,22 +10071,22 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Free-Space Loss Composite Fade Margin</b></td><td><font color=\"$cmp_fs_color\">$cmp_fs</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_fs_rain_color\">$cmp_fs_rain</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Non-Diverstiy ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_itm_color\">$cmp_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_itm_rain_color\">$cmp_itm_rain</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_div_itm_color\">$cmp_div_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_div_itm_rain_color\">$cmp_div_itm_rain</font> dB</td></tr>\n";
-  print F "</table><br><br><br><br><br><br><br><br>\n";
+  print F "</table>\n<!-- PAGE BREAK -->\n";
 
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Transmitter Site RF Safety</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>General</b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>Occupational</b></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Maximum Permissible Exposure</b></td><td><font color=\"blue\">$std1</font> mW/cm<sup>2</sup></td><td><font color=\"blue\">$std2</font> mW/cm<sup>2</sup></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Distance to RF Safety Compliance</b></td><td><font color=\"blue\">$dx1_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx1_m</font> meters)</td><td><font color=\"blue\">$dx2_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx2_m</font> meters)</td></tr>\n";
-  print F "<tr><td align=\"right\">(<a href=\"https://transition.fcc.gov/Bureaus/Engineering_Technology/Documents/bulletins/oet65/oet65.pdf\">FCC OET Bulletin 65</a>)&nbsp;&nbsp;<b>Estimated RF Power Density</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$rf_safe_pwrdens</font> mW/cm<sup>2</sup>&nbsp;&nbsp;&nbsp;&nbsp;(Directly Below the Radiating Antenna)</td></tr>\n";
+  print F "<tr><td align=\"right\">(<a href=\"https://transition.fcc.gov/Bureaus/Engineering_Technology/Documents/bulletins/oet65/oet65.pdf\" target=\"_blank\">FCC OET Bulletin 65</a>)&nbsp;&nbsp;<b>Estimated RF Power Density</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$rf_safe_pwrdens</font> mW/cm<sup>2</sup>&nbsp;&nbsp;&nbsp;&nbsp;(Directly Below the Radiating Antenna)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Total RF Input Power to the Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$tx_ant_input</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_input_mw</font> mW)</td></tr>\n";
   print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-A/part-15/subpart-C/subject-group-ECFR2f2e5828339709e/section-15.247\">FCC Part 15.247</a>)&nbsp;&nbsp;<b>Allowed RF Input Power to Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$max_ant_pwr</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$max_ant_pwr_mw</font> mW)</td></tr>\n";
   print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-C/part-74/subpart-F/section-74.644\">FCC Part 74.644</a>)&nbsp;&nbsp;<b>Maximum Allowable EIRP</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$fcc_eirp_dbm</font> dBm&nbsp;&nbsp;$fcc_check</td></tr>\n";
   print F "</table><br>\n";
 
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"2\"><font size=\"4\"><b>Vertical Space Diversity Antenna Parameters</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX-DIV)</b></td></tr>\n";
@@ -9991,7 +10099,7 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Diversity Antenna Gain</b></td><td><font color=\"blue\">$div_ant_dbi</font> dBi&nbsp;&nbsp;(<font color=\"blue\">$div_ant_dbd</font> dBd)&nbsp;&nbsp;$div_gain_check<br>Radome Loss: <font color=\"blue\">$rx_div_ant_gain_radome</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Diversity Antenna Mechanical Tilt</b></td><td><font color=\"blue\">$tilt_rtd</font>&deg; to TX</td></tr>\n";
   print F "</table><br><br>\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"4\"><b>Target Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>Outage Objective</b></td>\n";
@@ -10011,7 +10119,7 @@ open(F, ">", "index3.html") or die "Can't open index3.html: $!\n" ;
   print F "<html><head><title>Reliability Report</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"100%\">\n";
+  print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b><i>Without Spaced Vertical Antenna Diversity (Vigants/Free-Space)</i></b></td>\n";
   print F "<td bgcolor=\"#7EBDE5\"><b>Without Rain Loss</b></td>\n";
@@ -10065,7 +10173,7 @@ open(F, ">", "haat.html") or die "Can't open haat.html: $!\n" ;
   print F "<html><head><title>HAAT Calculations</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"5\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
   print F "<pre><font color=\"maroon\"><b>SPLAT! HAAT Calculation</b></font>\n\n";
 
   open(F1, "<", "$tx_name-site_report.txt") or die "Can't open file $tx_name-site_report.txt: $!\n";
@@ -10103,7 +10211,7 @@ open(F, ">", "splat.html") or die "Can't open splat.html: $!\n" ;
   print F "<html><head><title>SPLAT! Calculations</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"5\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"15\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table></center><br>\n";
   print F "\n<pre><font color=\"maroon\"><b>SPLAT! Path Profile Calculations</b></font>\n\n";
 
   $found = 0;
@@ -10159,9 +10267,9 @@ open(F, ">", "index5.html") or die "Can't open index5.html: $!\n" ;
   print F "<html><head><title>SPLAT! Coverage Reports</title><meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\"></head>\n";
   print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
-  print F "<center><table border=\"2\" cellpadding=\"5\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Coverage Reports</b></font></td></tr></table></center><br>\n";
+  print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"4\"><b>SPLAT! Coverage Reports</b></font></td></tr></table></center><br>\n";
   print F "<center>\n";
-  print F "<p><img src=\"TopoMap.png\" height=\"480\" width=\"640\"><br><b>General Coverage Topographical Map<br>$country_tx ($city_tx, $state_tx)</b></p>\n";
+  print F "<p><img src=\"TopoMap.png\" height=\"480\" width=\"640\"><br><b>General Coverage Topographical Map<br>$h_country_tx ($h_city_tx, $h_state_tx)</b></p>\n";
   if ($do_div eq "no") {
     print F "<p><img src=\"LOSMap.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b></p>\n";
   }
@@ -10180,7 +10288,7 @@ open(F, ">", "index5.html") or die "Can't open index5.html: $!\n" ;
     print F "<p><img src=\"LossMap-div.png\" height=\"480\" width=\"640\"><br><b>Approximate Omnidirectional ITWOM Path Loss Coverage at $rx_div_name</b></p>\n";
   }
   print F "<br><br><font size=\"-1\">\n";
-  print F "<table border=\"1\" cellpadding=\"5\"><tr><td bgcolor=\"#BABBBE\"><center>\n";
+  print F "<table border=\"1\" cellpadding=\"3\"><tr><td bgcolor=\"#BABBBE\"><center>\n";
  
   # Logo Version
   print F "These calculations are only estimates based on the provided data.<br>There is no guarantee that a microwave link is possible, even if it \"looks\" O.K.<br>This is mostly just for fun and I have no idea if it's accurate.<br><img src=\"../../../../gbppr-4.jpg\" height=\"210\"><br><a href=\"http://www.gbppr.net\">GBPPR Radiation Laboratory</a> $ver</center></font>\n";
@@ -10193,11 +10301,12 @@ close F;
 ## Make PDF output
 #
 $ENV{HTMLDOC_NOCGI}=1;
-&System($args = "$htmldoc --links --header ... --linkcolor blue --linkstyle plain --left 0.25in --footer ..1 --quiet --webpage -f $outpdf index1.html index2.html index3.html haat.html splat.html index5.html");
+#&System($args = "$htmldoc --links --header ... --linkcolor blue --linkstyle plain --left 0.25in --footer ..1 --quiet --webpage -f $outpdf index1.html index2.html index3.html haat.html splat.html index5.html");
+&System($htmldoc, "--links", "--header", "...", "--linkcolor", "blue", "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1", "--quiet", "--webpage", "-f", $outpdf, "index1.html", "index2.html", "index3.html", "haat.html", "splat.html", "index5.html");
 
 
 print "<script>document.getElementById('loading_box').style.display='none';</script>\n";
-print "<center><table border=\"2\" cellpadding=\"5\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
+print "<center><table border=\"2\" cellpadding=\"8\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
 
 print "<center>\n";
 print "<p><a href=\"tmp/$mon-$mday/$RAN/TerrainProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/TerrainProfile1.png\" height=\"480\" width=\"640\"></a>\n";
@@ -10209,28 +10318,31 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
 #print "<p><a href=\"tmp/$mon-$mday/$RAN/PathProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/PathProfile1.png\" height=\"480\" width=\"640\"></a>\n";
 
 if ($has_lidar && -f "LiDARProfile1.png") {
-  print "<p><a href=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" height=\"480\" width=\"640\"></a></p>\n";
+  print "<p><a href=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" height=\"480\" width=\"640\"></a>";
+  print "</p>\n" if $do_div ne "yes";
 }
 
 
 if ($do_div eq "yes") {
+  print "<p>" unless ($has_lidar && -f "LiDARProfile1.png");
   print "&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/PathProfile1-div.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/PathProfile1-div.png\" height=\"480\" width=\"640\"></a></p>\n";
-}
-else {
-  print "</p>\n";
 }
 
 print "</center>\n";
 
 print "<br><br><center>\n";
 print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"90%\">\n";
-print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"2\"><font size=\"5\"><b>Link Budget Summary: $project</b></font></td></tr>\n";
+print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"2\"><font size=\"5\"><b>Link Budget Summary: $h_project</b></font></td></tr>\n";
 #print "<tr><td align=\"right\" width=\"45%\"><b>Path Distance &amp; True Bearings</b></td><td><font color=\"blue\">$dist_mi</font> miles (<font color=\"blue\">$dist_km</font> km)&nbsp;&nbsp;-&nbsp;&nbsp;$tx_name &rarr; $rx_name: <font color=\"blue\">$AZSP</font>&deg; / $rx_name &rarr; $tx_name: <font color=\"blue\">$AZLP</font>&deg;</td></tr>\n";
 print "<tr><td align=\"right\" width=\"45%\"><b>Path Distance &amp; True Bearings</b></td><td><font color=\"blue\">$dist_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$dist_km</font> km)<br>$tx_name &rarr; $rx_name: <font color=\"blue\">$AZSP</font>&deg;&nbsp;&nbsp;&bull;&nbsp;&nbsp;$rx_name &rarr; $tx_name: <font color=\"blue\">$AZLP</font>&deg;</td></tr>\n";
-print "<tr><td align=\"right\"><b>(NLCD) Worst-Case Terrain Fresnel Clearance</b></td><td><font color=\"$min_fres_color\">$min_fres_str</font> at <font color=\"blue\">$min_fres_at</font>&nbsp;&nbsp;(<font color=\"$min_fres_color\">$min_fres_stat</font>)</td></tr>\n";
-print "<tr><td align=\"right\"><b>(NLCD) Worst-Case Terrain Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
-print "<tr><td align=\"right\"><b>(NLCD) Reflection Point Phase Change</b></td><td><font color=\"blue\">$refl_phase_html</font></td></tr>\n";
-print "<tr><td align=\"right\"><b>(NLCD) Reflected Path Line-of-Sight</b></td><td>$refl_los_html</td></tr>\n";
+#print "<tr><td align=\"right\"><b>(NLCD) Worst-Case Terrain Fresnel Clearance</b></td><td><font color=\"$min_fres_color\">$min_fres_str</font> at <font color=\"blue\">$min_fres_at</font>&nbsp;&nbsp;(<font color=\"$min_fres_color\">$min_fres_stat</font>)</td></tr>\n";
+#print "<tr><td align=\"right\"><b>(NLCD) Worst-Case Terrain Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
+#print "<tr><td align=\"right\"><b>(NLCD) Reflection Point Phase Change</b></td><td><font color=\"blue\">$refl_phase_html</font></td></tr>\n";
+#print "<tr><td align=\"right\"><b>(NLCD) Reflected Path Line-of-Sight</b></td><td>$refl_los_html</td></tr>\n";
+print "<tr><td align=\"right\"><b>(Terrain) Worst-Case Fresnel Clearance</b></td><td><font color=\"$min_fres_color\">$min_fres_str</font> at <font color=\"blue\">$min_fres_at</font>&nbsp;&nbsp;(<font color=\"$min_fres_color\">$min_fres_stat</font>)</td></tr>\n";
+print "<tr><td align=\"right\"><b>(Terrain) Worst-Case Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
+print "<tr><td align=\"right\"><b>(Terrain) Reflection Point Phase Change</b></td><td><font color=\"blue\">$refl_phase_html</font></td></tr>\n";
+print "<tr><td align=\"right\"><b>(Terrain) Reflected Path Line-of-Sight</b></td><td>$refl_los_html</td></tr>\n";
 if ($do_template eq "yes") {
   print "<tr><td align=\"right\"><b>Worst-Case NLCD Clutter Fresnel Clearance</b></td><td><font color=\"$min_lulc_color\"><b>$min_lulc_str</b></font></td></tr>\n";
 }
@@ -10246,30 +10358,29 @@ print "<tr><td align=\"right\"><b>Antenna Pointing / Tower-Sway Loss</b></td><td
 print "<tr><td align=\"right\"><b>ITWOM Received Signal vs. Threshold</b></td><td><font color=\"blue\">$rx_pwr_itm</font> dBm (Clear) / <font color=\"blue\">$rx_pwr_itm_rain</font> dBm (Rain)&nbsp;&nbsp;vs.&nbsp;&nbsp;<font color=\"blue\">$BER_dbm</font> dBm</td></tr>\n";
 print "<tr><td align=\"right\"><b>Composite Fade Margin</b></td><td><font color=\"$cmp_itm_color\">$cmp_itm dB</font> (Clear) / <font color=\"$cmp_itm_rain_color\">$cmp_itm_rain dB</font> (With Rain)</td></tr>\n";
 print "<tr><td align=\"right\"><b><a href=\"$pdfdir/R-REC-P.530-19-2025.pdf\" target=\"_blank\">ITU-R P.530</a> Dual-Polarity Rain XPD</b></td><td>$xpd_html</td></tr>\n";
-print "<tr><td align=\"right\"><b>Annual Multipath Reliability (ITWOM)</b></td><td><font color=\"blue\">$SES_nodiv_itm_per%</font> (<font color=\"blue\">$worst_nodiv_itm_yr $worst_nodiv_itm_yr_val</font>/yr outage) &bull; Rain: <font color=\"blue\">$SES_nodiv_itm_per_rain%</font></td></tr>\n";
+print "<tr><td align=\"right\"><b>Annual Multipath Reliability (ITWOM)</b></td><td><font color=\"blue\">$SES_nodiv_itm_per%</font> &bull; With Rain: <font color=\"blue\">$SES_nodiv_itm_per_rain%</font></td></tr>\n";
 print "</table><br>\n";
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"3\" width=\"90%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"6\" width=\"90%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"7\"><font size=\"5\"><b>ACM (Adaptive Coding &amp; Modulation) Step-Down Estimate</b></font></td></tr>\n";
-print "<tr><td bgcolor=\"#7EBDE5\"><b>Modulation Tier</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rel. Rate</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Threshold (dBm)</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Comp. Fade Margin (dB)</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Vigants Avail.</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>ITU-R P.530</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rain Avail.</b></td></tr>\n";
+print "<tr><td bgcolor=\"#7EBDE5\"><b>Modulation Tier</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rel. Rate</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Threshold (dBm)</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Comp. Fade Margin (db)</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Vigants Avail.</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>ITU-R P.530</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rain Avail.</b></td></tr>\n";
 print $acm_html_rows;
 print "</table><br>\n";
-
 print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
-print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Path Profile Report: $project</b></font></td></tr>\n";
+print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Path Profile Report: $h_project</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
-print "<tr><td align=\"right\"><b>Site Equipment Notes</b></td><td><font color=\"blue\">$tx_notes</font></td><td><font color=\"blue\">$rx_notes</font></td></tr>\n";
+print "<tr><td align=\"right\"><b>Site Equipment Notes</b></td><td><font color=\"blue\">$h_tx_notes</font></td><td><font color=\"blue\">$rx_notes</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Latitude</b></td><td><font color=\"blue\">$LAT1_D</font>&deg; <font color=\"blue\">$LAT1_M</font>' <font color=\"blue\">$LAT1_S</font>&quot; $LAT1_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LAT1</font>&deg;)</td><td><font color=\"blue\">$LAT2_D</font>&deg; <font color=\"blue\">$LAT2_M</font>' <font color=\"blue\">$LAT2_S</font>&quot; $LAT2_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LAT2</font>&deg;)</td></tr>\n";
 print "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Longitude</b></td><td><font color=\"blue\">$LON1_D</font>&deg; <font color=\"blue\">$LON1_M</font>' <font color=\"blue\">$LON1_S</font>&quot; $LON1_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LON1_geo</font>&deg;)</td><td><font color=\"blue\">$LON2_D</font>&deg; <font color=\"blue\">$LON2_M</font>' <font color=\"blue\">$LON2_S</font>&quot; $LON2_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LON2_geo</font>&deg;)</td></tr>\n";
-print "<tr><td align=\"right\"><a href=\"https://www.mrlc.gov/data/legends/national-land-cover-database-class-legend-and-description\" target=\"_blank\"><b>Land Cover</b></a></td><td><font color=\"blue\">$tx_land</font></td><td><font color=\"blue\">$rx_land</font></td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\" target=\"_blank\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
+print "<tr><td align=\"right\"><a href=\"https://www.mrlc.gov/data/legends/national-land-cover-database-class-legend-and-description\"><b>Land Cover</b></a></td><td><font color=\"blue\">$h_tx_land</font></td><td><font color=\"blue\">$h_rx_land</font></td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
 print "<tr><td align=\"right\"><b>Local Ground Elevation (AMSL)</b></td><td><font color=\"blue\">$tx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_elv_m</font> meters)</td><td><font color=\"blue\">$rx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_elv_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna Height (Center-of-Radiation)</b></td><td><font color=\"blue\">$tx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Overall Antenna Height (AMSL)</b></td><td><font color=\"blue\">$tx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_ov_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_ov_m</font> meters)</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\" target=\"_blank\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\" target=\"_blank\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\" target=\"_blank\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Type</b></td><td><font color=\"blue\">$tx_cab_desc1</font></td><td><font color=\"blue\">$rx_cab_desc1</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Length</b></td><td><font color=\"blue\">$tx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_length_m</font> meters)</td><td><font color=\"blue\">$rx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_length_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Loss Specification</b></td><td><font color=\"blue\">$tx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$tx_loss_per_100m</font> dB/100 meters)</td><td><font color=\"blue\">$rx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$rx_loss_per_100m</font> dB/100 meters)</td></tr>\n";
@@ -10279,7 +10390,7 @@ print "<tr><td align=\"right\"><b>Transmission Line Efficiency</b></td><td><font
 print "<tr><td align=\"right\"><b>Transmission Line Miscellaneous Loss</b></td><td><font color=\"blue\">$tx_misc_cab_loss</font> dB</td><td><font color=\"blue\">$rx_misc_cab_loss</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>Total Transmission Line Loss</b></td><td><font color=\"blue\">$tx_total_cable_loss</font> dB</td><td><font color=\"blue\">$rx_total_cable_loss</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>Miscellaneous Gain</b></td><td><font color=\"blue\">$tx_misc_gain</font> dB</td><td><font color=\"blue\">$rx_misc_gain</font> dB</td></tr>\n";
-print "<tr><td align=\"right\"><b>Antenna Model / Notes</b></td><td><font color=\"blue\">$tx_ant_notes</font></td><td><font color=\"blue\">$rx_ant_notes</font></td></tr>\n";
+print "<tr><td align=\"right\"><b>Antenna Model / Notes</b></td><td><font color=\"blue\">$h_tx_ant_notes</font></td><td><font color=\"blue\">$h_rx_ant_notes</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna Gain</b></td><td><font color=\"blue\">$tx_ant_gain_dbi</font> dBi&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_gain_dbd</font> dBd)<br>Radome Loss: <font color=\"blue\">$tx_ant_gain_radome</font> dB</td><td><font color=\"blue\">$rx_ant_gain_dbi</font> dBi&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_gain_dbd</font> dBd)<br>Radome Loss: <font color=\"blue\">$rx_ant_gain_radome</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna Mechanical Tilt</b></td><td><font color=\"blue\">$tilt_tr</font>&deg;</td><td><font color=\"blue\">$tilt_rt</font>&deg;</td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna (Parabolic) 3 dB Beamwidth</b></td><td><font color=\"blue\">$tx_ant_bw</font>&deg;</td><td><font color=\"blue\">$rx_ant_bw</font>&deg;</td></tr>\n";
@@ -10293,7 +10404,7 @@ print "<tr><td align=\"right\"><b>Effective Isotropic Radiated Power - dBx</b></
 print "<tr><td align=\"right\"><b>Effective Isotropic Radiated Power - Watts</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$eirp_mw</font> mW&nbsp;&nbsp;(<font color=\"blue\">$eirp_w</font> W)&nbsp;&nbsp;(<font color=\"blue\">$eirp_kw</font> kW)</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Transmitter Site RF Safety</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>General</b></td>\n";
@@ -10302,11 +10413,11 @@ print "<tr><td align=\"right\"><b>Maximum Permissible Exposure</b></td><td><font
 print "<tr><td align=\"right\"><b>Distance to RF Safety Compliance</b></td><td><font color=\"blue\">$dx1_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx1_m</font> meters)</td><td><font color=\"blue\">$dx2_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx2_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\">(<a href=\"https://transition.fcc.gov/Bureaus/Engineering_Technology/Documents/bulletins/oet65/oet65.pdf\" target=\"_blank\">FCC OET Bulletin 65</a>)&nbsp;&nbsp;<b>Estimated RF Power Density</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$rf_safe_pwrdens</font> mW/cm<sup>2</sup>&nbsp;&nbsp;&nbsp;&nbsp;(Directly Below the Radiating Antenna)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Total RF Input Power to the Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$tx_ant_input</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_input_mw</font> mW)</td></tr>\n";
-print "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-A/part-15/subpart-C/subject-group-ECFR2f2e5828339709e/section-15.247\" target=\"_blank\">FCC Part 15.247</a>)&nbsp;&nbsp;<b>Allowed RF Input Power to Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$max_ant_pwr</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$max_ant_pwr_mw</font> mW)</td></tr>\n";
-print "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-C/part-74/subpart-F/section-74.644\" target=\"_blank\">FCC Part 74.644</a>)&nbsp;&nbsp;<b>Maximum Allowable EIRP</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$fcc_eirp_dbm</font> dBm&nbsp;&nbsp;$fcc_check</td></tr>\n";
+print "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-A/part-15/subpart-C/subject-group-ECFR2f2e5828339709e/section-15.247\">FCC Part 15.247</a>)&nbsp;&nbsp;<b>Allowed RF Input Power to Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$max_ant_pwr</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$max_ant_pwr_mw</font> mW)</td></tr>\n";
+print "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-C/part-74/subpart-F/section-74.644\">FCC Part 74.644</a>)&nbsp;&nbsp;<b>Maximum Allowable EIRP</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$fcc_eirp_dbm</font> dBm&nbsp;&nbsp;$fcc_check</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Terrain &amp; Atmospheric Conditions</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\" colspan=\"3\"><b><i>Specifications</i></b></td></tr>\n";
 
@@ -10337,12 +10448,12 @@ print "<tr><td align=\"right\"><b>Longley-Rice Situation Variability</b></td><td
 print "<tr><td align=\"right\"><b>Longley-Rice Time Variability</b></td><td colspan=\"2\"><font color=\"blue\">$time</font>% Reliability</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Terrain Plotting Parameters</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
-print "<tr><td align=\"right\"><b>Region for Terrain Plotting</b></td><td><font color=\"blue\">$city_tx</font>, <font color=\"blue\">$state_tx</font><br>(<font color=\"blue\">$country_tx</font>)</td><td><font color=\"blue\">$city_rx</font>, <font color=\"blue\">$state_rx</font><br>(<font color=\"blue\">$country_rx</font>)</td></tr>\n";
+print "<tr><td align=\"right\"><b>Region for Terrain Plotting</b></td><td><font color=\"blue\">$h_city_tx</font>, <font color=\"blue\">$h_state_tx</font><br>(<font color=\"blue\">$h_country_tx</font>)</td><td><font color=\"blue\">$h_city_rx</font>, <font color=\"blue\">$h_state_rx</font><br>(<font color=\"blue\">$h_country_rx</font>)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Distance to the Radio Horizon</b></td><td><font color=\"blue\">$tx_rad_hor_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$tx_rad_hor_km</font> km)</td><td><font color=\"blue\">$rx_rad_hor_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$rx_rad_hor_km</font> km)</tr>\n";
 print "<tr><td align=\"right\"><b>Path Minimum Elevation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$min_elev_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$min_elev_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Path Average Elevation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$avg_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$avg_ht_m</font> meters)</td></tr>\n";
@@ -10375,7 +10486,7 @@ if ($do_template eq "yes") {
 
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Free-Space, ITM, Atmospheric, Rain, Misc. Losses</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
@@ -10408,13 +10519,13 @@ print "<tr><td align=\"right\"><b>(Primary Path)&nbsp;&nbsp;ITWOMv3 + Atmospheri
 print "<tr><td align=\"right\"><b>(Diversity Path)&nbsp;&nbsp;ITWOMv3 + Atmospheric + Misc. Losses</b></td><td><font color=\"blue\">$div_itm_pl</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$div_itm_pl_rain</font> dB</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Calculated Fade Margins</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$tx_name&nbsp;&nbsp;(TX)</b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
 print "<tr><td align=\"right\"><b>Receiver Threshold</b></td><td></td><td><font color=\"blue\">$BER_dbm</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$BER_uvolt</font> &micro;V)&nbsp;&nbsp;&nbsp;&nbsp;($BER_crit)</td></tr>\n";
-print "<tr><td align=\"right\"><b>Dispersive Fade Margin</b></td><td>&nbsp;</td><td><font color=\"blue\">$dfm_fs</font> dB</td></tr>\n";
+print "<tr><td align=\"right\"><b>Dispersive Fade Margin</b></td><td>&nbsp;<td><font color=\"blue\">$dfm_fs</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>External Interference Fade Margin</b></td><td>&nbsp;</td><td><font color=\"blue\">$eifm_fs</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>Adjacent Channel Interference Fade Margin</b></td><td>&nbsp;</td><td><font color=\"blue\">$aifm_fs</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>Minimum Composite Fade Margin for This Climate</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$min_fade</font> dB</td></tr>\n";
@@ -10432,7 +10543,7 @@ print "<tr><td align=\"right\"><b>Non-Diverstiy ITWOMv3 Loss Composite Fade Marg
 print "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_div_itm_color\">$cmp_div_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_div_itm_rain_color\">$cmp_div_itm_rain</font> dB</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Vertical Space Diversity Antenna Parameters</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX-DIV)</b></td></tr>\n";
@@ -10446,7 +10557,7 @@ print "<tr><td align=\"right\"><b>Diversity Antenna Gain</b></td><td><font color
 print "<tr><td align=\"right\"><b>Diversity Antenna Mechanical Tilt</b></td><td><font color=\"blue\">$tilt_rtd</font>&deg; to TX</td></tr>\n";
 print "</table><br><br>\n";
 
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Target Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>Outage Objective</b></td>\n";
@@ -10461,7 +10572,7 @@ print "<tr><td align=\"right\" bgcolor=\"#BBCCBB\"><b>Two-Way ITU-R High-Grade</
 print "</table><br><br>\n";
 
 # AAA
-print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"5\" width=\"70%\">\n";
+print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
 print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Without Spaced Vertical Antenna Diversity (Vigants/Free-Space)</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>Without Rain Loss</b></td>\n";
@@ -10469,7 +10580,7 @@ print "<td bgcolor=\"#7EBDE5\"><b>With Rain Loss (Crane)</b></td></tr>\n";
 print "<tr><td align=\"right\"><b>One-Way Multipath Probability of Outage</b></td><td><font color=\"blue\">$SES_nodiv_fs_yr</font> SES/year</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$SES_nodiv_fs_yr_rain</font> SES/year</td></tr>\n";
 print "<tr><td align=\"right\"><b>One-Way Multipath Reliability</b></td><td><font color=\"blue\">$SES_nodiv_fs_per</font>%</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$SES_nodiv_fs_per_rain</font>%</td></tr>\n";
 print "<tr><td align=\"right\"><b>Annual Multipath Severely Errored Seconds</b></td><td><font color=\"blue\">$worst_nodiv_fs_yr</font>&nbsp;&nbsp;$worst_nodiv_fs_yr_val</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$worst_nodiv_fs_yr_rain</font>&nbsp;&nbsp;$worst_nodiv_fs_yr_val_rain</td></tr>\n";
-print "<tr><td align=\"right\"><b>Annual Amplitude Dispersion Fading Outage</b></td><td><font color=\"blue\">$worst_amp_fade_fs</font> $worst_amp_fade_fs_val</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$worst_amp_fade_fs_rain</font> $worst_amp_fade_fs_rain_val</td></tr>\n";
+print "<tr><td align=\"right\"><b>Annual Amplitude Dispersion Fading Outage</b></td><td><font color=\"blue\">$worst_amp_fade_fs</font> $worst_amp_fade_fs_val</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$worst_amp_fade_fs_rain</font> $worst_amp_fade_fs_val</td></tr>\n";
 
 # BBB
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Without Spaced Vertical Antenna Diversity (Vigants/ITWOMv3)</i></b></td>\n";
@@ -10523,8 +10634,8 @@ print "</table><br><br>\n";
 #print "<b>          One-Way Multipath Probability of Outage :</b> <font color=\"blue\">$SES_div_fs_yr</font> SES/year  (<font color=\"blue\">$SES_div_fs_per</font>%)\n";
 #print "<b>        Annual Multipath Severely Errored Seconds :</b> <font color=\"blue\">$worst_div_fs_yr</font> $worst_div_fs_yr_val\n";
 
-print "<table border=\"2\" cellpadding=\"5\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table><br>\n";
-print "<table border=\"1\" cellpadding=\"5\">\n";
+print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Terrain Analysis Reports</b></font></td></tr></table><br>\n";
+print "<table border=\"1\" cellpadding=\"6\">\n";
 print "<tr><td bgcolor=\"#CCCCBB\">\n";
 print "<pre><font size=\"4\">\n";
 print "<font color=\"maroon\"><b><u>SPLAT! HAAT Calculation</u></b></font>\n\n";
@@ -10537,7 +10648,7 @@ while (<F>) {
 close F;
 
 print "</font></pre></td></tr></table><br>\n";
-print "<table border=\"1\" cellpadding=\"5\">\n";
+print "<table border=\"1\" cellpadding=\"6\">\n";
 print "<tr><td bgcolor=\"#BBCCBB\">\n";
 print "<pre><font size=\"4\">\n";
 print "<font color=\"maroon\"><b><u>SPLAT! HAAT Calculation</u></b></font>\n\n";
@@ -10551,7 +10662,7 @@ close F;
 print "</font></pre></td></tr></table><br>\n";
 
 if ($do_div eq "yes") {
-  print "<table border=\"1\" cellpadding=\"5\">\n";
+  print "<table border=\"1\" cellpadding=\"6\">\n";
   print "<tr><td bgcolor=\"#BBCCBB\">\n";
   print "<pre><font size=\"4\">\n";
   print "<font color=\"maroon\"><b><u>SPLAT! HAAT Calculation</u></b></font>\n\n";
@@ -10564,7 +10675,7 @@ if ($do_div eq "yes") {
   print "</font></pre></td></tr></table><br>\n";
 }
 
-print "<table border=\"1\" cellpadding=\"5\">\n";
+print "<table border=\"1\" cellpadding=\"6\">\n";
 print "<tr><td bgcolor=\"#CCCCBB\">\n";
 print "<pre><font size=\"4\">\n";
 print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
@@ -10586,7 +10697,7 @@ close F;
 print "</font></pre></td></tr></table><br>\n";
 
 if ($do_div eq "yes") {
-  print "<table border=\"1\" cellpadding=\"5\">\n";
+  print "<table border=\"1\" cellpadding=\"6\">\n";
   print "<tr><td bgcolor=\"#CCCCBB\">\n";
   print "<pre><font size=\"4\">\n";
   print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
@@ -10606,7 +10717,7 @@ if ($do_div eq "yes") {
   print "</font></pre></td></tr></table><br>\n";
 }
 
-print "<table border=\"1\" cellpadding=\"5\">\n";
+print "<table border=\"1\" cellpadding=\"6\">\n";
 print "<tr><td bgcolor=\"#BBCCBB\">\n";
 print "<pre><font size=\"4\">\n";
 print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
@@ -10626,8 +10737,8 @@ while ($line = <F>) {
 close F;
 
 print "</font></pre></td></tr></table><br>\n";
-print "<table border=\"2\" cellpadding=\"5\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Coverage Reports</b></font></td></tr></table>\n";
-print "<br><b>General Coverage Topographical Map<br>$country_tx ($city_tx, $state_tx)</b><br><a href=\"tmp/$mon-$mday/$RAN/TopoMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/TopoMap.png\" height=\"480\" width=\"640\"></a>\n";
+print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Coverage Reports</b></font></td></tr></table>\n";
+print "<br><b>General Coverage Topographical Map<br>$h_country_tx ($h_city_tx, $h_state_tx)</b><br><a href=\"tmp/$mon-$mday/$RAN/TopoMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/TopoMap.png\" height=\"480\" width=\"640\"></a>\n";
 
 if ($do_div eq "no") {
   print "<br><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap.png\" height=\"480\" width=\"640\"></a>\n";
@@ -10668,9 +10779,17 @@ if (-f "DirMap_viewer.html") {
 
 ## Create 3D Microwave Radio Path Analysis
 # 
-my $refl_arg = ($refl_point ne "") ? "--refl-point $refl_point " : "";
+#my $refl_arg = ($refl_point ne "") ? "--refl-point $refl_point " : "";
 
-system("/usr/local/bin/splat_kml_to_3d.py --tx-name $tx_name --rx-name $rx_name --tx-ground $tx_elv_ft --rx-ground $rx_elv_ft --tx-agl $tx_ant_ht_ft --rx-agl $rx_ant_ht_ft --units feet -f $frq_mhz -k $k_dec ${refl_arg} -o $tx_name-to-$rx_name-3D.kml $tx_name-to-$rx_name.kml");
+system(
+  "/usr/local/bin/splat_kml_to_3d.py",
+  "--tx-name", $tx_name, "--rx-name", $rx_name,
+  "--tx-ground", $tx_elv_ft, "--rx-ground", $rx_elv_ft,
+  "--tx-agl", $tx_ant_ht_ft, "--rx-agl", $rx_ant_ht_ft,
+  "--units", "feet", "-f", $frq_mhz, "-k", $k_dec,
+  ($refl_point ne "" ? ("--refl-point", $refl_point) : ()),
+  "-o", "$tx_name-to-$rx_name-3D.kml", "$tx_name-to-$rx_name.kml"
+);
 
 if (-f "$tx_name-to-$rx_name-3D.kml") {
   print "<p><a href=\"http://gbppr.ddns.net/view3d.cgi?kml=/cgi-bin/tmp/$mon-$mday/$RAN/$tx_name-to-$rx_name-3D.kml\" target=\"_blank\" rel=\"noopener\"><b>GBPPR 3D Microwave Radio Path Analysis</b></a></p>\n";
@@ -10858,6 +10977,7 @@ if (-f "lidar_profile.html") {
       my $m_f = ($a - $d) * 60.0;
       my $m   = int($m_f);
       my $s   = ($m_f - $m) * 60.0;
+	  if ($s >= 59.99995) { $s = 0; $m++; if ($m >= 60) { $m = 0; $d++; } }
       return sprintf("%0${pad_deg}d:%02d:%07.4f %s", $d, $m, $s, $hem);
     };
 
@@ -11233,7 +11353,8 @@ print "<br><br><b>Links to Google Maps :&nbsp;&nbsp;<a href=\"https://www.google
 #
 if ($do_ai eq "yes") {
   print "<br><br><br><br>EXPERIMENTAL BELOW<br>\n";  
-  system("/usr/local/bin/rf_link_report.pl --lat1 $LAT1 --lon1 $LON1_geo --h1 $tx_ant_ht_m --name1 $tx_name --lat2 $LAT2 --lon2 $LON2_geo --h2 $rx_ant_ht_m --name2 $rx_name --freq $frq_ghz --k $k_dec --map sat --clutter auto --out rf_report_topo.jpg >/dev/null 2>&1");
+  #system("/usr/local/bin/rf_link_report.pl --lat1 $LAT1 --lon1 $LON1_geo --h1 $tx_ant_ht_m --name1 $tx_name --lat2 $LAT2 --lon2 $LON2_geo --h2 $rx_ant_ht_m --name2 $rx_name --freq $frq_ghz --k $k_dec --map sat --clutter auto --out rf_report_topo.jpg >/dev/null 2>&1");
+
   print "<br><a href=\"tmp/$mon-$mday/$RAN/rf_report_topo.jpg\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/rf_report_topo.jpg\" height=\"480\" width=\"640\"></a>\n";
   print "<br><br><a href=\"http://gbppr.ddns.net/rf3d.cgi?lat1=$LAT1&lon1=$LON1_geo&h1=$tx_ant_ht_m&name1=$tx_name&lat2=$LAT2&lon2=$LON2_geo&h2=$rx_ant_ht_m&name2=$rx_name&freq=$frq_ghz&k=$k_dec\" rel=\"noopener\" target=\"_blank\"><b>GBPPR Microwave RF Path 3D Viewer</b></a>";
 }
@@ -11244,9 +11365,6 @@ print "<hr noshade size=\"10\">\n";
 print "<h3><p><i>Knowledge is Power</i></p></h3>\n";
 print "<hr noshade size=\"10\">\n";
 print "</center></font></body></html>\n";
-
-&flush(STDOUT);
-
 
 ## Done
 #
