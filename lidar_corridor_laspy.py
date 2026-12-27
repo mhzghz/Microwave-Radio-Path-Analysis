@@ -306,7 +306,7 @@ def read_laz_corridor_points(tile_url, lon1, lat1, m_per_deg_lon, m_per_deg_lat,
     return d_along[mask], zs[mask], cls[mask]
 
 
-def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, force_refl_mi=None):
+def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, force_refl_mi=None, step_m=10.0):
     if len(rows_out) < 4 or dist_mi <= 0:
         return None, None
 
@@ -317,22 +317,44 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
     k_max = max(1.333, min(4.0, k_ref))
 
     rho_map = {
-        "Ground":        0.70,
-        "Building":      0.40,
-        "Bridge":        0.40,
-        "Trees":         0.08,
-        "Trees/Unclass": 0.10,
-        "Unclassified":  0.20,
+        "Water":    0.90,
+        "Ground":   0.70,
+        "Building": 0.65,
+        "Bridge":   0.55,
     }
+
+    # Precompute flat-roof span (meters) for Building / Bridge bins
+    n_rows = len(rows_out)
+    roof_spans = [(0.0, 0.0)] * n_rows
+    for idx, r in enumerate(rows_out):
+        feat = r[6]
+        if feat in ("Building", "Bridge"):
+            z_roof = r[3] if feat == "Building" else r[2]
+            j_l, j_r = idx, idx
+            while j_l > 0 and rows_out[j_l - 1][6] == feat:
+                zr_l = rows_out[j_l - 1][3] if feat == "Building" else rows_out[j_l - 1][2]
+                if abs(zr_l - z_roof) <= 5.0:
+                    j_l -= 1
+                else:
+                    break
+            while j_r + 1 < n_rows and rows_out[j_r + 1][6] == feat:
+                zr_r = rows_out[j_r + 1][3] if feat == "Building" else rows_out[j_r + 1][2]
+                if abs(zr_r - z_roof) <= 5.0:
+                    j_r += 1
+                else:
+                    break
+            span_m = (j_r - j_l + 1) * step_m
+            half_mi = ((span_m * 0.5) / 1609.344) + 0.01
+            roof_spans[idx] = (span_m, half_mi)
 
     # Downsample blockage check points (~250 bins) for speed
     if len(rows_out) > 250:
         bsize = len(rows_out) / 250.0
         blk = []
         for b in range(250):
-            i0 = int(b * bsize)
-            i1 = min(len(rows_out) - 1, int((b + 1) * bsize) - 1)
-            seg = rows_out[i0:i1 + 1]
+            bi0 = int(b * bsize)
+            bi1 = min(len(rows_out) - 1, int((b + 1) * bsize) - 1)
+            seg = rows_out[bi0:bi1 + 1]
             best_g = max(seg, key=lambda r: r[1])
             best_d = max(seg, key=lambda r: r[2])
             blk.append((best_g[0], best_g[1], best_d[2]))
@@ -341,11 +363,35 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
 
     worst_fade, strongest_rho, fallback = None, None, None
 
-    for r in rows_out:
-        d1, zi, dsm_ft, _, _, hag_ft, feat, _ = r
+    for idx, r in enumerate(rows_out):
+        d1, g_ft, dsm_ft, bldg_ft, _, hag_ft, feat, _ = r
         d2 = dist_mi - d1
         if d1 < 0.05 or d2 < 0.05:
             continue
+
+        # Only allow realistic exposed specular surfaces unless --refl-mi forces a point
+        if force_refl_mi is None:
+            if feat in ("Trees", "Trees/Unclass", "Unclassified"):
+                continue
+            if feat in ("Building", "Bridge") and roof_spans[idx][0] < 25.0:
+                continue
+
+        if feat == "Building":
+            zi = bldg_ft
+            surf_desc = f"Building Roof, {max(0.0, bldg_ft - g_ft):.1f} ft AGL"
+            skip_half_mi = max(0.03, roof_spans[idx][1])
+        elif feat == "Bridge":
+            zi = dsm_ft
+            surf_desc = f"Bridge Deck, {hag_ft:.1f} ft AGL"
+            skip_half_mi = max(0.03, roof_spans[idx][1])
+        elif feat == "Water":
+            zi = g_ft
+            surf_desc = "Water"
+            skip_half_mi = 0.03
+        else:
+            zi = g_ft
+            surf_desc = feat
+            skip_half_mi = 0.03
 
         if force_refl_mi is not None:
             k_spec = k_ref
@@ -377,7 +423,7 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
         d_leg1_min, d_leg2_min = 999999.0, 999999.0
 
         for xj, zj_g, zj_d in blk:
-            if abs(xj - d1) < 0.03 or xj < 0.03 or (dist_mi - xj) < 0.03:
+            if abs(xj - d1) < skip_half_mi or xj < 0.03 or (dist_mi - xj) < 0.03:
                 continue
             bulge_j = (xj * (dist_mi - xj)) / (1.5 * k_spec)
             zg_c = zj_g + bulge_j
@@ -400,7 +446,7 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
 
         cand = {
             "d1": d1, "d2": d2, "zi": zi, "k_spec": k_spec, "n_fres": n_fres,
-            "rho0": rho0, "fade_db": fade_db, "feat": feat, "hag_ft": hag_ft,
+            "rho0": rho0, "fade_db": fade_db, "feat": feat, "surf_desc": surf_desc, "hag_ft": hag_ft,
             "g_leg1_clr": g_leg1_min > 0, "g_leg1_min": g_leg1_min,
             "g_leg2_clr": g_leg2_min > 0, "g_leg2_min": g_leg2_min,
             "d_leg1_clr": d_leg1_min > 0, "d_leg1_min": d_leg1_min,
@@ -412,8 +458,12 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
                 fallback = cand
             continue
 
-        if not (cand["g_leg1_clr"] and cand["g_leg2_clr"]):
-            if fallback is None or abs(k_spec - k_ref) < abs(fallback["k_spec"] - k_ref):
+        # Require full LiDAR DSM clearance (buildings + trees + ground) to be unobstructed
+        if not (cand["d_leg1_clr"] and cand["d_leg2_clr"]):
+            # Prefer bare-earth-clear candidates in fallback over completely terrain-blocked ones
+            g_ok = (cand["g_leg1_clr"] and cand["g_leg2_clr"])
+            fb_g_ok = (fallback["g_leg1_clr"] and fallback["g_leg2_clr"]) if fallback else False
+            if fallback is None or (g_ok and not fb_g_ok) or (g_ok == fb_g_ok and abs(k_spec - k_ref) < abs(fallback["k_spec"] - k_ref)):
                 fallback = cand
             continue
 
@@ -427,7 +477,6 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
 
     best = worst_fade if (worst_fade and worst_fade["fade_db"] < -0.5) else strongest_rho
     return best, fallback
-
 
 def fmt_los_leg(label, is_clr, min_ft):
     if min_ft >= 999998.0:
@@ -987,16 +1036,16 @@ def main():
             summary_lines.append(fres_line)
 
         refl_best, refl_fb = find_specular_reflection(
-            rows_out, dist_mi, args.freq, args.h1, args.h2, args.k, force_refl_mi=args.refl_mi
+            rows_out, dist_mi, args.freq, args.h1, args.h2, args.k, force_refl_mi=args.refl_mi, step_m=args.step
         )
         r_info = refl_best or refl_fb
         if refl_best is not None:
             r_line = (
-                f"Specular Reflection        : {refl_best['d1']:.2f} mi ({refl_best['feat']}, {refl_best['hag_ft']:.1f} ft clutter) | "
+                f"Specular Reflection        : {refl_best['d1']:.2f} mi ({refl_best['surf_desc']}) | "
                 f"K_spec={refl_best['k_spec']:.2f} | N={refl_best['n_fres']:.1f} | Fade={refl_best['fade_db']:+.2f} dB"
             )
         elif refl_fb is not None:
-            r_line = f"Specular Reflection        : Blocked Ground Candidate at {refl_fb['d1']:.2f} mi ({refl_fb['feat']}, K_spec={refl_fb['k_spec']:.2f})"
+            r_line = f"Specular Reflection        : Blocked Candidate at {refl_fb['d1']:.2f} mi ({refl_fb['surf_desc']}, K_spec={refl_fb['k_spec']:.2f})"
         else:
             r_line = "Specular Reflection        : None (no specular reflection point in K=[0.67..1.33])"
         print(r_line)

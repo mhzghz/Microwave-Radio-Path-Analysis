@@ -369,72 +369,60 @@ sub _add_los_key {
     ? (["#00FF00", "$sites[0]"], ["#00FFFF", "$sites[1]"], ["#FFFF00", "$sites[0]+$sites[1]"])
     : (["#00FF00", "$sites[0]"]);
 
-  my @rows;
-  if (defined $rx_ht && $rx_ht ne "") {
-    my $hdr_txt = "Line-of-Sight ($rx_ht ft Rx)";
-    $hdr_txt =~ s/%/%%/g;
-    $hdr_txt =~ s/^@//;
-    my $hdr_png = "$workdir/los_hdr.png";
-    unlink $hdr_png;
-    if (system(
-      "/usr/bin/convert", "-background", "none", "-fill", "#111111",
-      "-font", "DejaVu-Sans-Bold", "-pointsize", $pt,
-      "label:$hdr_txt", $hdr_png
-    ) == 0 && -f $hdr_png) {
-      push @rows, $hdr_png;
-    }
+  my @lines;
+  my $has_hdr = (defined $rx_ht && $rx_ht ne "") ? 1 : 0;
+  push @lines, "Line-of-Sight ($rx_ht ft Rx)" if $has_hdr;
+  for my $it (@items) {
+    push @lines, "     " . $it->[1];
   }
 
-  for my $idx (0 .. $#items) {
-    my ($hex, $lbl) = @{$items[$idx]};
-    $lbl =~ s/%/%%/g;
-    $lbl =~ s/^@//;
-    my $row_png = "$workdir/los_row_$idx.png";
-    unlink $row_png;
-    if (system(
-      "/usr/bin/convert", "-background", "none", "-fill", "#111111",
-      "-font", "DejaVu-Sans-Bold", "-pointsize", $pt,
-      "label:$lbl", $row_png
-    ) == 0 && -f $row_png) {
-      chomp(my $rh = `identify -format "%h" \Q$row_png\E 2>/dev/null`);
-      $rh = ($rh && $rh =~ /^\d+$/) ? int($rh) : ($pt + 4);
-      my $sw  = $rh - 4; $sw = 10 if $sw < 10;
-      my $y0  = int(($rh - $sw) / 2);
-      my $y1  = $y0 + $sw - 1;
-      my $pad = $sw + 10;
-      if (system(
-        "/usr/bin/convert", $row_png,
-        "-gravity", "West", "-background", "none", "-splice", "${pad}x0",
-        "-gravity", "NorthWest",
-        "-fill", $hex, "-stroke", "#222222", "-strokewidth", "1",
-        "-draw", "rectangle 0,$y0 $sw,$y1",
-        "-gravity", "North", "-background", "none", "-splice", "0x3",
-        $row_png
-      ) == 0 && -f $row_png) {
-        push @rows, $row_png;
-      }
-    }
-  }
+  my $full_txt = join("\n", @lines);
+  $full_txt =~ s/%/%%/g;
+  $full_txt =~ s/^@//;
 
-  if (@rows) {
+  my $txt_png = "$workdir/los_txt.png";
+  my $key_png = "$workdir/los_key.png";
+  unlink $txt_png, $key_png;
+
+  if (system(
+    "/usr/bin/convert", "-background", "none", "-fill", "#111111",
+    "-font", "DejaVu-Sans-Bold", "-pointsize", $pt, "-gravity", "West",
+    "label:$full_txt", $txt_png
+  ) == 0 && -f $txt_png) {
+    chomp(my $kh = `identify -format "%h" \Q$txt_png\E 2>>'$workdir/run.log'`);
+    my $n_lines = scalar(@lines);
+    $kh = ($kh && $kh =~ /^\d+$/) ? int($kh) : ($n_lines * ($pt + 6));
+    my $line_h = $kh / $n_lines;
+    my $sw = int($line_h * 0.68);
+    $sw = 10 if $sw < 10;
+
+    my @draw_args;
+    for my $idx (0 .. $#items) {
+      my $line_idx = $idx + $has_hdr;
+      my $cy = (($line_idx + 0.5) / $n_lines) * $kh;
+      my $y0 = int($cy - ($sw / 2));
+      my $y1 = $y0 + $sw;
+      my $x0 = 1;
+      my $x1 = 1 + $sw;
+      push @draw_args, "-fill", $items[$idx][0], "-stroke", "#222222", "-strokewidth", "1",
+                       "-draw", "rectangle $x0,$y0 $x1,$y1";
+    }
+
     my $bg_alpha = ($ck_bg_opacity > 0.75) ? $ck_bg_opacity : 0.85;
-    my $key_png  = "$workdir/los_key.png";
-    unlink $key_png;
     if (system(
-      "/usr/bin/convert", @rows,
-      "-gravity", "West", "-background", "none", "-append",
+      "/usr/bin/convert", $txt_png,
+      @draw_args,
       "-background", "rgba(255,255,255,$bg_alpha)", "-flatten",
-      "-compose", "Copy", "-bordercolor", "rgba(255,255,255,$bg_alpha)", "-border", "12x8",
-      "-bordercolor", "#333333", "-border", "2",
+      "-bordercolor", "rgba(255,255,255,$bg_alpha)", "-border", "12x8",
+      "-compose", "Copy", "-bordercolor", "#333333", "-border", "2",
       $key_png
     ) == 0 && -f $key_png) {
       system("/usr/bin/convert", $img_file, $key_png,
              "-gravity", $ck_gravity, "-geometry", "+20+20",
              "-compose", "Over", "-composite", $img_file);
     }
-    unlink $key_png if -f $key_png;
   }
-  unlink $_ for @rows;
+  unlink $txt_png, $key_png;
 }
 
 sub run_splat_topo {
@@ -2325,7 +2313,7 @@ if ($country_tx eq "United States") {
 
   run_splat_topo("${hd_flag}-t tx.qth -L $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap1 -sc -png -imperial -itwom -d $s_dir", "$tx_name Omnidirectional ITWOM Path Loss");
 
-  push @bg_jobs, sub { render_topo_path_map("TopoMap.png", $LAT1, $LON1_geo, $LAT2, $LON2_geo, $tx_name, $rx_name, "$tx_name to $rx_name ($dist_mi mi / $frq_mhz MHz)"); };
+  push @bg_jobs, sub { render_topo_path_map("TopoMap.png", $LAT1, $LON1_geo, $LAT2, $LON2_geo, $tx_name, $rx_name, "$tx_name to $rx_name (Distance: $dist_mi mi)"); };
   push @bg_jobs, sub { run_splat_topo("${hd_flag}-t rx.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap2 -sc -png -imperial -itwom -d $s_dir", "$rx_name Omnidirectional ITWOM Path Loss"); };
   push @bg_jobs, sub { run_splat_topo("${hd_flag}-t tx.qth rx.qth -c $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LOSMap -sc -png -imperial -d $s_dir", "Line-of-Sight ($tx_name / $rx_name)"); };
   if ($do_div eq "yes") {

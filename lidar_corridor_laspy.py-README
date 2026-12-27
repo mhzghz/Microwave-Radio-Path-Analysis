@@ -30,8 +30,11 @@ LiDAR Discovery & Streaming:
         intersecting the rotated corridor polygon are downloaded.
       - Reuses persistent HTTPS connections per worker thread for fast S3 tile
         streaming.
-  * ASPRS Classification & Ground Interpolation:
-      - Filters out noise points (ASPRS Class 7 and Class 18).
+  * ASPRS Classification, Despiking & Ground Interpolation:
+      - Filters out noise points (ASPRS Class 7 and Class 18) and suppresses
+        isolated 1-2 point aerial outliers (birds/clouds/stray returns) while
+        preserving real multi-point building rooftops and trees (disable with
+        --no-despike).
       - Separates Bare Earth Ground (Class 2), Buildings (Class 6), Trees /
         Vegetation (Classes 3-5), Bridge Decks (Class 17), Water (Class 9),
         and unclassified above-ground clutter (Class 1, used for trees in many
@@ -47,10 +50,19 @@ RF Link & Propagation Analysis (when --freq, --h1, --h2 are supplied):
         configured effective Earth radius (--k).
       - Flags PASS (>= 60%) or OBSTRUCTED (< 60%) with the exact distance,
         feature type, and height AGL.
-  * Specular Reflection Scanner:
-      - Scans across K = [0.67 .. 1.33] for specular ground bounce points.
-      - Checks TX->Refl and Refl->RX line-of-sight against BOTH Bare Ground
-        and LiDAR DSM (buildings/trees) to detect clutter-blocked reflections.
+  * Specular Reflection Scanner (Exposed Ground, Water & Flat Rooftops):
+      - Scans across K = [0.67 .. 1.33] for physically reachable specular
+        reflection points:
+          * Ground & Water bins reflect at ground_ft (rho0 = 0.70 / 0.90).
+          * Building & Bridge bins reflect off the rooftop (bldg_ft / dsm_ft,
+            rho0 = 0.65 / 0.55) rather than the ground underneath, and require
+            a flat roof span >= 25 m (within +/- 5 ft) so small pitched houses
+            are treated as scatterers rather than mirrors.
+          * Tree / Vegetation bins are excluded as specular mirrors because
+            foliage scatters/absorbs RF energy and blocks ground bounces.
+      - Evaluates TX->Refl and Refl->RX line-of-sight against BOTH Bare Ground
+        and the full LiDAR DSM (buildings + trees). A candidate is marked clear
+        only when both legs clear all LiDAR structures and terrain.
       - Computes Fresnel zone number (N) and approximate two-ray fade depth.
       - Optionally forces evaluation of a specific distance via --refl-mi.
   * Flexible K-Factor Input:
@@ -60,16 +72,22 @@ RF Link & Propagation Analysis (when --freq, --h1, --h2 are supplied):
 Profile Plot (--plot):
   * Generates a 2000x1600 PNG (plus monospace footer) using gnuplot +
     ImageMagick:
-      - Header matching path.cgi's TerrainProfile1.png (Frequency, True/Magnetic
-        North Azimuths, DMS Lat/Lon, Ground Elevation, Antenna Height AGL, and
-        vertical outside-axis AMSL antenna elevation labels).
+      - K-curved Earth terrain, buildings, and trees (+ d1*d2/(1.5*K) Earth
+        bulge) with straight LOS beam, Fresnel ellipses, and reflected ray
+        matching path.cgi's TerrainProfile1.png and PathProfile1.png.
+      - Header matching TerrainProfile1.png (Frequency, True/Magnetic North
+        Azimuths, DMS Lat/Lon, Ground Elevation, Antenna Height AGL, and
+        inside boxed white-background AMSL antenna elevation labels).
+      - Automatically extends bare-earth ground flush to 0 and dist_mi if a
+        LiDAR survey boundary stops slightly short of an endpoint.
       - Layered fills: Trees / Above-Ground Clutter (forest green), Buildings
         Class 6 (charcoal slate), Bare Earth Ground (brown), LOS Beam (blue),
         shaded 60% First Fresnel Zone (red), 100% First Fresnel Zone (green),
         and dashed/dotted Specular Reflection rays.
-      - Wildlife markers: Turkey (U+1F983) perched on the tallest tree,
-        Eagle (U+1F985) soaring in the widest open-sky clearing, and Duck
-        (U+1F986) placed on the widest Class 9 Water crossing (if present).
+      - Wildlife markers: Turkey (U+1F983) perched on the tallest tree in the
+        middle portion (18%-82%) of the path, Eagle (U+1F985) soaring in the
+        widest open-sky clearing, and Duck (U+1F986) placed on the widest
+        Class 9 Water crossing (if present).
       - Fixed-font (DejaVu-Sans-Mono) summary block appended along the bottom
         with coordinates, dataset URL, tile/point stats, tallest building,
         max clutter, Fresnel clearance, and reflection LOS checks.
@@ -92,6 +110,7 @@ Corridor & EPT Tuning:
   --step FLOAT          Output profile bin length in meters (default: 10.0)
   --workers INT         Parallel tile download threads (default: 8)
   --all-surveys         Query all overlapping 3DEP surveys instead of newest
+  --no-despike          Disable isolated 1-2 point bird/noise spike filtering
   --cache PATH          Path to cached boundaries GeoJSON
                         (default: /var/cache/usgs-lidar/usgs_lidar_resources.geojson)
   --refresh-index       Force re-download of USGS 3DEP boundaries GeoJSON
@@ -121,11 +140,12 @@ Outputs:
 3. OUTPUT TSV COLUMNS (--out)
 --------------------------------------------------------------------------------
 
-The output TSV file contains 8 tab-separated columns:
+The output TSV file contains 8 tab-separated columns (in raw AMSL feet,
+independent of --k):
 
   dist_mi    Distance from TX (miles)
   ground_ft  Bare-earth ground elevation AMSL (feet, Class 2 / interpolated)
-  dsm_ft     Maximum LiDAR surface elevation AMSL (feet, all non-noise points)
+  dsm_ft     Maximum LiDAR surface elevation AMSL (feet, despiked non-noise)
   bldg_ft    Classified building elevation AMSL (feet, Class 6)
   veg_ft     Classified vegetation elevation AMSL (feet, Classes 3-5)
   hag_ft     Height Above Ground of tallest clutter in bin (dsm_ft - ground_ft)
