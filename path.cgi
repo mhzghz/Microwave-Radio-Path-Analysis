@@ -9838,8 +9838,7 @@ print F "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">
 print F "<body bgcolor=\"#D3D3D3\" text=\"#000000\" link=\"blue\">\n";
 print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
 print F "<center><table border=\"2\" cellpadding=\"8\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
-print F "<center>\n";
-print F "<p><img src=\"TerrainProfile1.png\" height=\"480\" width=\"640\"></p>\n";
+print F "<center><p><img src=\"TerrainProfile1.png\" height=\"480\" width=\"640\"></p>\n";
 
 if ($do_lulc eq "yes" && $country_tx eq "United States") {
   print F "<p><img src=\"LULCProfile1-ref.png\" height=\"480\" width=\"640\">\n";
@@ -9868,7 +9867,7 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
   }
 }
 
-print F "<p><img src=\"PathProfile1.png\" height=\"480\" width=\"640\">\n";
+# print F "<p><img src=\"PathProfile1.png\" height=\"480\" width=\"640\">\n";
 
 # Add Image Watermark (single pass)
 if (-f "LiDARProfile1.png") {
@@ -9911,16 +9910,21 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Worst-Case Terrain Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Reflection Point Phase Change</b></td><td><font color=\"blue\">$refl_phase_html</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Reflected Path Line-of-Sight</b></td><td>$refl_los_html</td></tr>\n";
+
   if ($do_template eq "yes") {
     print F "<tr><td align=\"right\"><b>Worst-Case NLCD Clutter Fresnel Clearance</b></td><td><font color=\"$min_lulc_color\"><b>$min_lulc_str</b></font></td></tr>\n";
   }
+
   if ($has_lidar) {
     print F "<tr><td align=\"right\"><b>(3DEP LiDAR) Worst-Case Fresnel Clearance</b></td><td bgcolor=\"#BBCCBB\"><font color=\"$lidar_fres_color\">$lidar_fres_str</font> at <font color=\"blue\">$lidar_fres_at</font>&nbsp;&nbsp;(<font color=\"$lidar_fres_color\">$lidar_fres_stat</font> - $lidar_fres_detail)<br>$lidar_clutter_str</td></tr>\n";
   }
+
   print F "<tr><td align=\"right\"><b>ITU-R P.526-15 Terrain Diffraction</b></td><td>Delta-Bullington: <font color=\"$p526_terr_color\">$p526_terr_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_terr_ke_str</font> dB (&nu;=$p526_terr_nu_str at $p526_terr_mi_str mi)<br>Sub-Refractive K=&frac23; Delta-Bullington: <font color=\"blue\">$p526_terr_k23_str dB</font></td></tr>\n";
+
   if ($has_lidar) {
     print F "<tr><td align=\"right\"><b>ITU-R P.526-15 3DEP LiDAR Diffraction</b></td><td bgcolor=\"#BBCCBB\">Delta-Bullington: <font color=\"$p526_lidar_color\">$p526_lidar_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_lidar_ke_str</font> dB (&nu;=$p526_lidar_nu_str at $p526_lidar_mi_str mi)<br>Sub-Refractive K=&frac23; Delta-Bullington: <font color=\"blue\">$p526_lidar_k23_str dB</font></td></tr>\n";
   }
+
   print F "<tr><td align=\"right\"><b>Sub-Refractive Clearance (K=&frac23; / K=&frac12;)</b></td><td>Terrain: $sub_terr_k23_s (K=&frac23;) &bull; $sub_terr_k12_s (K=&frac12;)$sub_lidar_html<br>Remaining Fade Margin (K=&frac23;): <font color=\"$sub_risk_color\">$sub_rem_fm dB ($sub_risk_stat)</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna Pointing / Tower-Sway Loss</b></td><td>0.5&deg; Sway: <font color=\"blue\">$sway05_tot_s</font> dB (TX $sway05_tx_s / RX $sway05_rx_s) &bull; 1.0&deg; Sway: <font color=\"$sway_color\">$sway10_tot_s</font> dB ($sway_flag)<br>Max Symmetric Sway Within Margin: &plusmn;<font color=\"blue\">$sway_max_deg&deg;</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>ITWOM Received Signal vs. Threshold</b></td><td><font color=\"blue\">$rx_pwr_itm</font> dBm (Clear) / <font color=\"blue\">$rx_pwr_itm_rain</font> dBm (Rain)&nbsp;&nbsp;vs.&nbsp;&nbsp;<font color=\"blue\">$BER_dbm</font> dBm</td></tr>\n";
@@ -9932,7 +9936,7 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"7\"><font size=\"4\"><b>ACM (Adaptive Coding &amp; Modulation) Step-Down Estimate</b></font></td></tr>\n";
   print F "<tr><td bgcolor=\"#7EBDE5\"><b>Modulation Tier</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rel. Rate</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Threshold</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Comp. FM</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Vigants Avail.</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>ITU-R P.530</b></td><td bgcolor=\"#7EBDE5\" align=\"center\"><b>Rain Avail.</b></td></tr>\n";
   print F $acm_pdf_rows;
-  print F "</table><br>\n";
+  print F "</table>\n<!-- PAGE BREAK -->\n";
 
   print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
   print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Path Profile Report: $h_project</b></font></td></tr>\n";
@@ -9943,13 +9947,13 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Latitude</b></td><td><font color=\"blue\">$LAT1_D</font>&deg; <font color=\"blue\">$LAT1_M</font>' <font color=\"blue\">$LAT1_S</font>&quot; $LAT1_val&nbsp;&nbsp;(<font color=\"blue\">$LAT1</font>&deg;)</td><td><font color=\"blue\">$LAT2_D</font>&deg; <font color=\"blue\">$LAT2_M</font>' <font color=\"blue\">$LAT2_S</font>&quot; $LAT2_val&nbsp;&nbsp;(<font color=\"blue\">$LAT2</font>&deg;)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Longitude</b></td><td><font color=\"blue\">$LON1_D</font>&deg; <font color=\"blue\">$LON1_M</font>' <font color=\"blue\">$LON1_S</font>&quot; $LON1_val&nbsp;&nbsp;(<font color=\"blue\">$LON1_geo</font>&deg;)</td><td><font color=\"blue\">$LON2_D</font>&deg; <font color=\"blue\">$LON2_M</font>' <font color=\"blue\">$LON2_S</font>&quot; $LON2_val&nbsp;&nbsp;(<font color=\"blue\">$LON2_geo</font>&deg;)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Land Cover</b></td><td><font color=\"blue\">$h_tx_land</font></td><td><font color=\"blue\">$rx_land</font></td></tr>\n";
-  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\" target=\"_blank\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
+  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Local Ground Elevation (AMSL)</b></td><td><font color=\"blue\">$tx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_elv_m</font> meters)</td><td><font color=\"blue\">$rx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_elv_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Antenna Height (Center-of-Radiation)</b></td><td><font color=\"blue\">$tx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Overall Antenna Height (AMSL)</b></td><td><font color=\"blue\">$tx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_ov_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_ov_m</font> meters)</td></tr>\n";
-  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\" target=\"_blank\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
-  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\" target=\"_blank\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
-  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\" target=\"_blank\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
+  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
+  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
+  print F "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Transmission Line Type</b></td><td><font color=\"blue\">$tx_cab_desc2</font></td><td><font color=\"blue\">$rx_cab_desc2</font></td></tr>\n";
   print F "<tr><td align=\"right\"><b>Transmission Line Length</b></td><td><font color=\"blue\">$tx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_length_m</font> meters)</td><td><font color=\"blue\">$rx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_length_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Transmission Line Loss Specification</b></td><td><font color=\"blue\">$tx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$tx_loss_per_100m</font> dB/100 meters)</td><td><font color=\"blue\">$rx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$rx_loss_per_100m</font> dB/100 meters)</td></tr>\n";
@@ -10082,8 +10086,8 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Distance to RF Safety Compliance</b></td><td><font color=\"blue\">$dx1_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx1_m</font> meters)</td><td><font color=\"blue\">$dx2_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$dx2_m</font> meters)</td></tr>\n";
   print F "<tr><td align=\"right\">(<a href=\"https://transition.fcc.gov/Bureaus/Engineering_Technology/Documents/bulletins/oet65/oet65.pdf\" target=\"_blank\">FCC OET Bulletin 65</a>)&nbsp;&nbsp;<b>Estimated RF Power Density</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$rf_safe_pwrdens</font> mW/cm<sup>2</sup>&nbsp;&nbsp;&nbsp;&nbsp;(Directly Below the Radiating Antenna)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Total RF Input Power to the Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$tx_ant_input</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_input_mw</font> mW)</td></tr>\n";
-  print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-A/part-15/subpart-C/subject-group-ECFR2f2e5828339709e/section-15.247\" target=\"_blank\">FCC Part 15.247</a>)&nbsp;&nbsp;<b>Allowed RF Input Power to Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$max_ant_pwr</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$max_ant_pwr_mw</font> mW)</td></tr>\n";
-  print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-C/part-74/subpart-F/section-74.644\" target=\"_blank\">FCC Part 74.644</a>)&nbsp;&nbsp;<b>Maximum Allowable EIRP</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$fcc_eirp_dbm</font> dBm&nbsp;&nbsp;$fcc_check</td></tr>\n";
+  print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-A/part-15/subpart-C/subject-group-ECFR2f2e5828339709e/section-15.247\">FCC Part 15.247</a>)&nbsp;&nbsp;<b>Allowed RF Input Power to Antenna</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$max_ant_pwr</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$max_ant_pwr_mw</font> mW)</td></tr>\n";
+  print F "<tr><td align=\"right\">(<a href=\"https://www.ecfr.gov/current/title-47/chapter-I/subchapter-C/part-74/subpart-F/section-74.644\">FCC Part 74.644</a>)&nbsp;&nbsp;<b>Maximum Allowable EIRP</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$fcc_eirp_dbm</font> dBm&nbsp;&nbsp;$fcc_check</td></tr>\n";
   print F "</table><br>\n";
 
   print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
@@ -10301,9 +10305,7 @@ close F;
 ## Make PDF output
 #
 $ENV{HTMLDOC_NOCGI}=1;
-#&System($args = "$htmldoc --links --header ... --linkcolor blue --linkstyle plain --left 0.25in --footer ..1 --quiet --webpage -f $outpdf index1.html index2.html index3.html haat.html splat.html index5.html");
-&System($htmldoc, "--links", "--header", "...", "--linkcolor", "blue", "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1", "--quiet", "--webpage", "-f", $outpdf, "index1.html", "index2.html", "index3.html", "haat.html", "splat.html", "index5.html");
-
+&System($htmldoc, "--links", "--header", "...", "--linkcolor", "blue", "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1", "--quiet", "--webpage", "--charset", "utf-8", "-f", $outpdf, "index1.html", "index2.html", "index3.html", "haat.html", "index5.html");
 
 print "<script>document.getElementById('loading_box').style.display='none';</script>\n";
 print "<center><table border=\"2\" cellpadding=\"8\"><tr><td align=\"center\" bgcolor=\"#7EBDE5\"><font size=\"6\"><b>Microwave Radio Path Analysis Results</b></font></td></tr></table></center>\n";
@@ -10314,6 +10316,8 @@ print "<p><a href=\"tmp/$mon-$mday/$RAN/TerrainProfile1.png\" target=\"_blank\">
 if ($do_lulc eq "yes" && $country_tx eq "United States") {
   print "&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/LULCProfile1-ref.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LULCProfile1-ref.png\" height=\"480\" width=\"640\"></a></p>\n";
 }
+
+#print "<p><a href=\"tmp/$mon-$mday/$RAN/PathProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/PathProfile1.png\" height=\"480\" width=\"640\"></a>\n";
 
 if ($has_lidar && -f "LiDARProfile1.png") {
   print "<p><a href=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LiDARProfile1.png\" height=\"480\" width=\"640\"></a>";
@@ -10341,16 +10345,20 @@ print "<tr><td align=\"right\"><b>(Terrain) Worst-Case Fresnel Clearance</b></td
 print "<tr><td align=\"right\"><b>(Terrain) Worst-Case Reflection</b></td><td><font color=\"$refl_color\">$refl_summary</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>(Terrain) Reflection Point Phase Change</b></td><td><font color=\"blue\">$refl_phase_html</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>(Terrain) Reflected Path Line-of-Sight</b></td><td>$refl_los_html</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"$pdfdir/R-REC-P.526-16-2025.pdf\" target=\"_blank\">ITU-R P.526-15</a> Terrain Diffraction</b></td><td>Delta-Bullington: <font color=\"$p526_terr_color\">$p526_terr_str</font> dB&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_terr_ke_str</font> dB (&nu;=$p526_terr_nu_str at $p526_terr_mi_str mi)<br>Sub-Refractive K=&frac23; Delta-Bullington: <font color=\"blue\">$p526_terr_k23_str</font> dB</td></tr>\n";
+
 if ($do_template eq "yes") {
   print "<tr><td align=\"right\"><b>Worst-Case NLCD Clutter Fresnel Clearance</b></td><td><font color=\"$min_lulc_color\"><b>$min_lulc_str</b></font></td></tr>\n";
 }
+
 if ($has_lidar) {
   print "<tr><td align=\"right\"><b>(3DEP LiDAR) Worst-Case Fresnel Clearance</b></td><td bgcolor=\"#BBCCBB\"><font color=\"$lidar_fres_color\">$lidar_fres_str</font> at <font color=\"blue\">$lidar_fres_at</font>&nbsp;&nbsp;(<font color=\"$lidar_fres_color\">$lidar_fres_stat</font> - $lidar_fres_detail)<br>$lidar_clutter_str</td></tr>\n";
 }
-print "<tr><td align=\"right\"><b><a href=\"$pdfdir/R-REC-P.526-16-2025.pdf\" target=\"_blank\">ITU-R P.526-15</a> Terrain Diffraction</b></td><td>Delta-Bullington: <font color=\"$p526_terr_color\">$p526_terr_str</font> dB&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_terr_ke_str</font> dB (&nu;=$p526_terr_nu_str at $p526_terr_mi_str mi)<br>Sub-Refractive K=&frac23; Delta-Bullington: <font color=\"blue\">$p526_terr_k23_str</font> dB</td></tr>\n";
+
 if ($has_lidar) {
   print "<tr><td align=\"right\"><b><a href=\"$pdfdir/R-REC-P.526-16-2025.pdf\" target=\"_blank\">ITU-R P.526-15</a> 3DEP LiDAR Diffraction</b></td><td bgcolor=\"#BBCCBB\">Delta-Bullington: <font color=\"$p526_lidar_color\">$p526_lidar_str</font> dB&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_lidar_ke_str</font> dB (&nu;=$p526_lidar_nu_str at $p526_lidar_mi_str mi)<br>Sub-Refractive K=&frac23; Delta-Bullington: <font color=\"blue\">$p526_lidar_k23_str</font> dB</td></tr>\n";
 }
+
 print "<tr><td align=\"right\"><b>Sub-Refractive Clearance (K=&frac23; / K=&frac12;)</b></td><td>Terrain: $sub_terr_k23_s (K=&frac23;) &bull; $sub_terr_k12_s (K=&frac12;)$sub_lidar_html<br>Remaining Fade Margin (K=&frac23;): <font color=\"$sub_risk_color\">$sub_rem_fm</font> dB (<font color=\"$sub_risk_color\">$sub_risk_stat</font>)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna Pointing / Tower-Sway Loss</b></td><td>0.5&deg; Sway: <font color=\"blue\">$sway05_tot_s</font> dB (TX $sway05_tx_s / RX $sway05_rx_s) &bull; 1.0&deg; Sway: <font color=\"$sway_color\">$sway10_tot_s</font> dB ($sway_flag)<br>Max Symmetric Sway Within Margin: &plusmn;<font color=\"blue\">$sway_max_deg&deg;</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>ITWOM Received Signal vs. Threshold</b></td><td><font color=\"blue\">$rx_pwr_itm</font> dBm (Clear) / <font color=\"blue\">$rx_pwr_itm_rain</font> dBm (Rain)&nbsp;&nbsp;vs.&nbsp;&nbsp;<font color=\"blue\">$BER_dbm</font> dBm</td></tr>\n";
@@ -10371,14 +10379,14 @@ print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX)</b></td></tr>\n";
 print "<tr><td align=\"right\"><b>Site Equipment Notes</b></td><td><font color=\"blue\">$h_tx_notes</font></td><td><font color=\"blue\">$rx_notes</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Latitude</b></td><td><font color=\"blue\">$LAT1_D</font>&deg; <font color=\"blue\">$LAT1_M</font>' <font color=\"blue\">$LAT1_S</font>&quot; $LAT1_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LAT1</font>&deg;)</td><td><font color=\"blue\">$LAT2_D</font>&deg; <font color=\"blue\">$LAT2_M</font>' <font color=\"blue\">$LAT2_S</font>&quot; $LAT2_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LAT2</font>&deg;)</td></tr>\n";
 print "<tr><td align=\"right\"><b>(WGS84)&nbsp;&nbsp;Longitude</b></td><td><font color=\"blue\">$LON1_D</font>&deg; <font color=\"blue\">$LON1_M</font>' <font color=\"blue\">$LON1_S</font>&quot; $LON1_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LON1_geo</font>&deg;)</td><td><font color=\"blue\">$LON2_D</font>&deg; <font color=\"blue\">$LON2_M</font>' <font color=\"blue\">$LON2_S</font>&quot; $LON2_val&nbsp;&nbsp;&nbsp;&nbsp;(<font color=\"blue\">$LON2_geo</font>&deg;)</td></tr>\n";
-print "<tr><td align=\"right\"><a href=\"https://www.mrlc.gov/data/legends/national-land-cover-database-class-legend-and-description\" target=\"_blank\"><b>Land Cover</b></a></td><td><font color=\"blue\">$h_tx_land</font></td><td><font color=\"blue\">$h_rx_land</font></td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\" target=\"_blank\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
+print "<tr><td align=\"right\"><a href=\"https://www.mrlc.gov/data/legends/national-land-cover-database-class-legend-and-description\"><b>Land Cover</b></a></td><td><font color=\"blue\">$h_tx_land</font></td><td><font color=\"blue\">$h_rx_land</font></td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Universal_Transverse_Mercator_coordinate_system\">UTM</a> Zone / Easting / Northing Coordinates</b></td><td><font color=\"blue\">$utm_zone_tx</font> / <font color=\"blue\">$easting_tx</font> / <font color=\"blue\">$northing_tx</font> kilometers</td><td><font color=\"blue\">$utm_zone_rx</font> / <font color=\"blue\">$easting_rx</font> / <font color=\"blue\">$northing_rx</font> kilometers</td></tr>\n";
 print "<tr><td align=\"right\"><b>Local Ground Elevation (AMSL)</b></td><td><font color=\"blue\">$tx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_elv_m</font> meters)</td><td><font color=\"blue\">$rx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_elv_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Antenna Height (Center-of-Radiation)</b></td><td><font color=\"blue\">$tx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Overall Antenna Height (AMSL)</b></td><td><font color=\"blue\">$tx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_ant_ht_ov_m</font> meters)</td><td><font color=\"blue\">$rx_ant_ht_ov_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_ant_ht_ov_m</font> meters)</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\" target=\"_blank\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\" target=\"_blank\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
-print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\" target=\"_blank\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/True_north\">True North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP</font>&deg; to RX</td><td><font color=\"blue\">$AZLP</font>&deg; to TX</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/North_magnetic_pole\">Magnetic North</a> Azimuth</b></td><td><font color=\"blue\">$AZSP_MN</font>&deg; to RX</td><td><font color=\"blue\">$AZLP_MN</font>&deg; to TX</td></tr>\n";
+print "<tr><td align=\"right\"><b><a href=\"https://en.wikipedia.org/wiki/Magnetic_declination\">Magnetic Declination</a></b></td><td><font color=\"blue\">$magdec_tx</font>&deg; $magdir_tx</td><td><font color=\"blue\">$magdec_rx</font>&deg; $magdir_rx</td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Type</b></td><td><font color=\"blue\">$tx_cab_desc1</font></td><td><font color=\"blue\">$rx_cab_desc1</font></td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Length</b></td><td><font color=\"blue\">$tx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$tx_length_m</font> meters)</td><td><font color=\"blue\">$rx_length_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_length_m</font> meters)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Transmission Line Loss Specification</b></td><td><font color=\"blue\">$tx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$tx_loss_per_100m</font> dB/100 meters)</td><td><font color=\"blue\">$rx_loss_per_100f</font> dB/100 feet&nbsp;&nbsp;(<font color=\"blue\">$rx_loss_per_100m</font> dB/100 meters)</td></tr>\n";
@@ -10493,7 +10501,7 @@ print "<tr><td align=\"right\"><b>Temperate Climate Foliage Loss</b></td><td ali
 print "<tr><td align=\"right\"><b>Crane Rain Model Attenuation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$crane_rain_att_total</font> dB&nbsp;&nbsp;(<font color=\"blue\">$crane_rain_att_mi</font> dB/mile)&nbsp;&nbsp;(<font color=\"blue\">$crane_rain_att_km</font> dB/km)<br>Rain Rate: <font color=\"blue\">$rate</font> mm/hr</td></tr>\n";
 print "<tr><td align=\"right\"><b>NASA Simplified Rain Model Attenuation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$nasa_rain_att_total</font> dB</td></tr>\n";
 print "<tr><td align=\"right\"><b>ITU-R P.838-3 / P.530-19 Rain Attenuation</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$itu_rain_att_total</font> dB&nbsp;&nbsp;(<font color=\"blue\">$itu_gamma_mi</font> dB/mi, <font color=\"blue\">$itu_gamma_km</font> dB/km &bull; d<sub>eff</sub>=<font color=\"blue\">$itu_rain_eff_mi</font> mi)<br>Annual Rain Availability: $itu_rain_avail_html</td></tr>\n";
-print "<tr><td align=\"right\"><b>Dual-Pol Rain XPD (ITU-R P.530 &sect;4.2)</b></td><td align=\"center\" colspan=\"2\">$xpd_html</td></tr>\n";
+print "<tr><td align=\"right\"><b>(ITU-R P.530 &sect;4.2) Dual-Polarity Rain Rain XPD</b></td><td align=\"center\" colspan=\"2\">$xpd_html</td></tr>\n";
 
 print "<tr><td align=\"right\"><b>Effective Rain Path Distance</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$rain_eff_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$rain_eff_km</font> km)</td></tr>\n";
 print "<tr><td align=\"right\"><b>Estimated Attenuation Due to Water Vapor</b></td><td align=\"center\" colspan=\"2\"><font color=\"blue\">$water_att_total</font> dB&nbsp;&nbsp;(<font color=\"blue\">$water_att_mi</font> dB/mile)&nbsp;&nbsp;(<font color=\"blue\">$water_att_km</font> dB/km)<br>Water Vapor Density: <font color=\"blue\">$wvd</font> gm/m<sup>3</sup></td></tr>\n";
@@ -10673,68 +10681,64 @@ if ($do_div eq "yes") {
   print "</font></pre></td></tr></table><br>\n";
 }
 
-print "<table border=\"1\" cellpadding=\"6\">\n";
-print "<tr><td bgcolor=\"#CCCCBB\">\n";
-print "<pre><font size=\"4\">\n";
-print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
+#print "<table border=\"1\" cellpadding=\"6\">\n";
+#print "<tr><td bgcolor=\"#CCCCBB\">\n";
+#print "<pre><font size=\"4\">\n";
+#print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
+#$found = 0;
+#open(F, "<", "$rx_name-to-$tx_name.txt") or die "Can't open file $rx_name-to-$tx_name.txt: $!\n";
+#while ($line = <F>) {
+#  chomp $line;
+#  if ($line =~ /Site Name/) {
+#    $found = 1;
+#  }
+#
+#  if ($found) {
+#    print "$line\n";
+#  }
+#}
+#close F;
+#print "</font></pre></td></tr></table><br>\n";
+#
+#if ($do_div eq "yes") {
+#  print "<table border=\"1\" cellpadding=\"6\">\n";
+#  print "<tr><td bgcolor=\"#CCCCBB\">\n";
+#  print "<pre><font size=\"4\">\n";
+#  print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
+#  $found = 0;
+#  open(F, "<", "$rx_div_name-to-$tx_name.txt") or die "Can't open file $rx_div_name-to-$tx_name.txt: $!\n";
+#  while ($line = <F>) {
+#    chomp $line;
+#    if ($line =~ /Site Name/) {
+#      $found = 1;
+#    }
+#
+#    if ($found) {
+#      print "$line\n";
+#    }
+#  }
+#  close F;
+#  print "</font></pre></td></tr></table><br>\n";
+#}
+#print "<table border=\"1\" cellpadding=\"6\">\n";
+#print "<tr><td bgcolor=\"#BBCCBB\">\n";
+#print "<pre><font size=\"4\">\n";
+#print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
+#$found = 0;
+#open(F, "<", "$tx_name-to-$rx_name.txt") or die "Can't open file $tx_name-to-$rx_name.txt: $!\n";
+#while ($line = <F>) {
+#  chomp $line;
+#  if ($line =~ /Site Name/) {
+#	$found = 1;
+#  }
+#
+#  if ($found) {
+#    print "$line\n";
+#  }
+#}
+#close F;
+#print "</font></pre></td></tr></table><br>\n";
 
-$found = 0;
-open(F, "<", "$rx_name-to-$tx_name.txt") or die "Can't open file $rx_name-to-$tx_name.txt: $!\n";
-while ($line = <F>) {
-  chomp $line;
-  if ($line =~ /Site Name/) {
-    $found = 1;
-  }
-
-  if ($found) {
-    print "$line\n";
-  }
-}
-close F;
-
-print "</font></pre></td></tr></table><br>\n";
-
-if ($do_div eq "yes") {
-  print "<table border=\"1\" cellpadding=\"6\">\n";
-  print "<tr><td bgcolor=\"#CCCCBB\">\n";
-  print "<pre><font size=\"4\">\n";
-  print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
-  $found = 0;
-  open(F, "<", "$rx_div_name-to-$tx_name.txt") or die "Can't open file $rx_div_name-to-$tx_name.txt: $!\n";
-  while ($line = <F>) {
-    chomp $line;
-    if ($line =~ /Site Name/) {
-      $found = 1;
-    }
-
-    if ($found) {
-      print "$line\n";
-    }
-  }
-  close F;
-  print "</font></pre></td></tr></table><br>\n";
-}
-
-print "<table border=\"1\" cellpadding=\"6\">\n";
-print "<tr><td bgcolor=\"#BBCCBB\">\n";
-print "<pre><font size=\"4\">\n";
-print "<font color=\"maroon\"><b><u>SPLAT! Path Profile Calculations</u></b></font>\n\n";
-
-$found = 0;
-open(F, "<", "$tx_name-to-$rx_name.txt") or die "Can't open file $tx_name-to-$rx_name.txt: $!\n";
-while ($line = <F>) {
-  chomp $line;
-  if ($line =~ /Site Name/) {
-	$found = 1;
-  }
-
-  if ($found) {
-    print "$line\n";
-  }
-}
-close F;
-
-print "</font></pre></td></tr></table><br>\n";
 print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7EBDE5\" align=\"center\"><font size=\"5\"><b>SPLAT! Coverage Reports</b></font></td></tr></table>\n";
 print "<br><b>General Coverage Topographical Map<br>$h_country_tx ($h_city_tx, $h_state_tx)</b><br><a href=\"tmp/$mon-$mday/$RAN/TopoMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/TopoMap.png\" height=\"480\" width=\"640\"></a>\n";
 
