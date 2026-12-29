@@ -118,19 +118,25 @@ if (($ENV{'REQUEST_METHOD'} // '') ne 'POST' || $clen == 0) {
 
 @pairs = split(/&/, $buffer);
 foreach $pair (@pairs) {
-  ($name, $value) = split(/=/, $pair);
+  ($name, $value) = split(/=/, $pair, 2);
   $value =~ tr/+/ /;
   $value =~ s/%([a-fA-F0-9][a-fA-F0-9])/pack("C", hex($1))/eg;
   $FORM{$name} = $value;
 }
 
-my $frq         = $FORM{'frq'};
+my $frq         = parse_num($FORM{'frq'}, undef);
 my $frq_val     = $FORM{'frq_val'};
-my $frq_div     = $FORM{'frq_div'};
+my $frq_div     = parse_num($FORM{'frq_div'}, 0);
 my $frq_div_val = $FORM{'frq_div_val'};
+fail_html("ENTER A VALID FREQUENCY") unless defined $frq && $frq > 0;
 
-my $pwr_out     = $FORM{'pwr_out'};
+my $pwr_out     = parse_num($FORM{'pwr_out'}, undef);
 my $pwr_out_val = $FORM{'pwr_out_val'};
+fail_html("ENTER A VALID TRANSMITTER POWER") unless defined $pwr_out;
+if ($pwr_out_val =~ /\A(?:milliwatts|watts|kilowatts)\z/ && $pwr_out <= 0) {
+  fail_html("LINEAR RF POWER MUST BE GREATER THAN 0");
+}
+# \A and \z match the exact start and end of a string (unlike ^ and $, which allow a trailing \n). Adding + 0 converts a validated string to a Perl number.
 
 my $project = $FORM{'project'};
 my $tx_name = $FORM{'tx_name'};
@@ -276,7 +282,59 @@ my $ht_hrbwet_val = $FORM{'ht_hrbwet_val'};
 ## Subroutines
 #
 
-# clean system() call for SPLAT! with proper error catching and clean user provided parameters
+# Helper for running a command and appending its output to a log file
+sub run_logged {
+  my ($log_file, $program, @args) = @_;
+  my $pid = fork();
+  die "Cannot fork: $!" unless defined $pid;
+
+  if ($pid == 0) {
+    open(STDOUT, ">>", $log_file) or _exit(127);
+    open(STDERR, ">&STDOUT")      or _exit(127);
+
+    exec { $program } $program, @args or _exit(127);
+    };
+
+  waitpid($pid, 0);
+  return $? == 0 ? 1 : 0;
+}
+
+# Because use Math::Complex is loaded, passing 1.0000000000000002 (from float rounding) or negative roots to acos() / sqrt() creates complex numbers instead of errors.
+sub safe_acos {
+  my ($x) = @_;
+  $x =  1.0 if $x >  1.0;
+  $x = -1.0 if $x < -1.0;
+  return acos($x);
+}
+
+# Form Input Clean-Up
+#
+# tr/0-9.//csd lets a lone "." slip past truthiness checks (if (!$frq)). Add a small validator:
+sub parse_num {
+  my ($raw, $default) = @_;
+  return $default unless defined $raw;
+  $raw =~ s/^\s+|\s+$//g;
+  return ($raw =~ /\A-?(?:\d+(?:\.\d*)?|\.\d+)\z/) ? ($raw + 0) : $default;
+}
+
+# Diversity Antenna Spacing Check
+# 
+sub nearest_odd_half_wave {
+  my ($dist_ft, $half_wave_ft) = @_;
+  return 1 if !$half_wave_ft || $half_wave_ft <= 0;
+
+  my $mult = int(($dist_ft / $half_wave_ft) + 0.5); # round to nearest integer
+  if ($mult <= 1) {
+    $mult = 1;
+  }
+  elsif ($mult % 2 == 0) {
+    $mult--;
+  }
+  return $mult;
+}
+
+# Clean system() call for SPLAT! with proper error catching and clean user provided parameters
+#
 sub run_command {
   my ($program, @args) = @_;
   my $pid = fork();
@@ -534,8 +592,7 @@ sub run_splat_topo {
   my $workdir = "_topo_tmp_$$";
   mkdir $workdir unless -d $workdir;
 
-  my $cmd = join(" ", map { my $q = $_; $q =~ s/'/'\\''/g; "'$q'" } ($splat, @args));
-  if (system("$cmd >'$workdir/run.log' 2>&1") != 0) {
+  unless (run_logged("$workdir/run.log", $splat, @args)) {
     warn "run_splat_topo: SPLAT! failed (see $workdir/run.log)\n";
     return 0;
   }
@@ -550,11 +607,45 @@ sub run_splat_topo {
   }
   return 0 unless $cov_img;
 
-  my ($width, $height, $px0, $trim) = (0, 0, "", "");
-  if (open(my $id_fh, "-|", "/usr/bin/convert", $cov_img, "-depth", "8", "-fuzz", "5%", "-format", "%w\t%h\t%[pixel:p{0,0}]\t%@", "info:")) {
-    chomp(my $meta = <$id_fh> // "");
-    close $id_fh;
-    ($width, $height, $px0, $trim) = split(/\t/, $meta);
+  # my $probe_cov = sub { ... }; is an anonymous subroutine (closure) stored in a lexical variable. 
+  # It lets you call the exact same convert probe both before and after the retry without duplicating code, and it automatically
+  # sees $cov_img from the enclosing run_splat_topo scope.
+
+  my $probe_cov = sub {
+    my ($w, $h, $p0, $tr) = (0, 0, "", "");
+    if (open(my $id_fh, "-|", "/usr/bin/convert", "-quiet", $cov_img, "-depth", "8", "-fuzz", "5%",
+             "-format", "%w\t%h\tsrgb(%[fx:int(255*p{0,0}.r)],%[fx:int(255*p{0,0}.g)],%[fx:int(255*p{0,0}.b)])\t%@", "info:")) {
+      chomp(my $meta = <$id_fh> // "");
+      close $id_fh;
+      ($w, $h, $p0, $tr) = split(/\t/, $meta);
+    }
+    return ($w, $h, $p0, $tr);
+  };
+
+  my ($width, $height, $px0, $trim) = $probe_cov->();
+  return 0 unless $width && $height;
+
+  # If SPLAT! drew zero contour pixels (blank image) because -db was too high, retry down to -150 dBm
+  my $is_blank = (!defined $trim || $trim !~ /\A(\d+)x(\d+)\+(\d+)\+(\d+)/ || $1 == 0 || $2 == 0) ? 1 : 0;
+  if ($is_blank) {
+    my $retried = 0;
+    for (my $i = 0; $i < $#args; $i++) {
+      if ($args[$i] eq "-db" && $args[$i + 1] =~ /\A-?\d+(?:\.\d+)?\z/ && $args[$i + 1] > -150) {
+        $args[$i + 1] = "-150";
+        $retried = 1;
+        last;
+      }
+    }
+    if ($retried && run_logged("$workdir/run.log", $splat, @args)) {
+      $title .= " (Floor: -150 dBm)" if defined $title;
+      ($cov_img, $kml_file, $geo_file, $ck_img) = ("", "", "", "");
+      (my $base = $out_arg) =~ s/\.(png|ppm)$//i;
+      for my $f ("$base.png", "$base.ppm")       { if (-f $f) { $cov_img = $f; last; } }
+      $kml_file = "$base.kml" if -f "$base.kml";
+      $geo_file = "$base.geo" if -f "$base.geo";
+      for my $f ("$base-ck.png", "$base-ck.ppm") { if (-f $f) { $ck_img = $f; last; } }
+      ($width, $height, $px0, $trim) = $probe_cov->() if $cov_img;
+    }
   }
 
   return 0 unless $width && $height;
@@ -641,19 +732,28 @@ sub run_splat_topo {
   my $final_tmp = "$workdir/final.miff";
   unlink $topo_tif, $final_tmp;
 
-  my $gw_cmd = join(" ", map { my $q = $_; $q =~ s/'/'\\''/g; "'$q'" } (
+  #my $gw_cmd = join(" ", map { my $q = $_; $q =~ s/'/'\\''/g; "'$q'" } (
+  # "gdalwarp", "-q",
+  #  "-t_srs", "EPSG:4326",
+  #  "-te", $c_west, $c_south, $c_east, $c_north,
+  #  "-te_srs", "EPSG:4326",
+  #  "-ts", $out_w, $out_h,
+  #  "-r", "cubic",
+  #  "-overwrite",
+  #  $topo_xml, $topo_tif));
+
+  my $gw_ok = run_logged(
+    "$workdir/run.log",
     "gdalwarp", "-q",
     "-t_srs", "EPSG:4326",
     "-te", $c_west, $c_south, $c_east, $c_north,
     "-te_srs", "EPSG:4326",
     "-ts", $out_w, $out_h,
-    "-r", "cubic",
-    "-overwrite",
+    "-r", "cubic", "-overwrite",
     $topo_xml, $topo_tif
-  ));
-  my $gw_rc = system("$gw_cmd >>'$workdir/run.log' 2>&1");
+  );
 
-  if ($gw_rc == 0 && -f $topo_tif) {
+  if ($gw_ok && -f $topo_tif) {
     system(
       "/usr/bin/convert",
       "(", $cov_img, "-crop", "${cw}x${ch}+${x0}+${y0}", "+repage",
@@ -667,7 +767,7 @@ sub run_splat_topo {
     );
   }
   else {
-    warn "run_splat_topo: gdalwarp failed ($gw_rc), falling back to cropped coverage\n";
+    warn "run_splat_topo: gdalwarp failed ($?), falling back to cropped coverage\n";
     system("/usr/bin/convert", $cov_img, "-crop", "${cw}x${ch}+${x0}+${y0}", "+repage", "-resize", "${out_w}x${out_h}!", $final_tmp);
   }
   return 0 unless -f $final_tmp;
@@ -779,17 +879,29 @@ sub render_topo_path_map {
   my $final_tmp = "$workdir/topo_path.miff";
   unlink $topo_tif, $final_tmp;
 
-  my $gw_cmd = join(" ", map { my $q = $_; $q =~ s/'/'\\''/g; "'$q'" } (
+  #my $gw_cmd = join(" ", map { my $q = $_; $q =~ s/'/'\\''/g; "'$q'" } (
+  #  "gdalwarp", "-q",
+  #  "-t_srs", "EPSG:4326",
+  #  "-te", $c_west, $c_south, $c_east, $c_north,
+  #  "-te_srs", "EPSG:4326",
+  #  "-ts", $w, $h,
+  #  "-r", "cubic",
+  #  "-overwrite",
+  #  $topo_xml, $topo_tif
+  #));
+  my $gw_ok = run_logged(
+    "$workdir/run.log",
     "gdalwarp", "-q",
     "-t_srs", "EPSG:4326",
     "-te", $c_west, $c_south, $c_east, $c_north,
     "-te_srs", "EPSG:4326",
     "-ts", $w, $h,
-    "-r", "cubic",
-    "-overwrite",
+    "-r", "cubic", "-overwrite",
     $topo_xml, $topo_tif
-  ));
-  return 0 unless system("$gw_cmd >>'$workdir/run.log' 2>&1") == 0 && -f $topo_tif;
+  );
+
+  #return 0 unless system("$gw_cmd >>'$workdir/run.log' 2>&1") == 0 && -f $topo_tif;
+  return 0 unless $gw_ok && -f $topo_tif;
 
   my $x1 = (($lon1 - $c_west)  / ($c_east - $c_west))   * ($w - 1);
   my $y1 = (($c_north - $lat1) / ($c_north - $c_south)) * ($h - 1);
@@ -1426,11 +1538,8 @@ if ($do_div eq "yes") {
 
   # User supplied diversity spacing
   # Spacing should be an ODD multiple of 1/2 wavelength
-  $div_check = sprintf "%.f", $div_ft / $wav_half_ft;
-
-  if ($div_check % 2 == 0) {
-    $div_check--;
-  }
+  # $div_check = sprintf "%.f", $div_ft / $wav_half_ft;
+  $div_check = nearest_odd_half_wave($div_ft, $wav_half_ft);
  
   # Adjust user supplied value
   $div_calc_ft = sprintf "%.2f", $div_check * $wav_half_ft;
@@ -1445,16 +1554,12 @@ if ($do_div eq "yes") {
   }
  
   # Spacing should be an ODD multiple of 1/2 wavelength
-  $div_check = sprintf "%.f", $div_space_ft / $wav_half_ft;
-
-  if ($div_check % 2 == 0) {
-    $div_check--;
-  }
+  # $div_check = sprintf "%.f", $div_space_ft / $wav_half_ft;
+  $div_check = nearest_odd_half_wave($div_space_ft, $wav_half_ft);
   
   # Adjust calculted value 
   $div_space_ft = sprintf "%.2f", $div_check * $wav_half_ft;
   $div_space_m  = sprintf "%.2f", $div_check * $wav_half_ft * 0.3048; # feet to meters
-
 }
 else {
   # Calculate ideal spacing based on wavelength
@@ -1466,10 +1571,12 @@ else {
   }
 
   # Spacing should be an ODD multiple of 1/2 wavelength
-  $div_check = sprintf "%.f", $div_space_ft / $wav_half_ft;
+  # $div_check = sprintf "%.f", $div_space_ft / $wav_half_ft;
+  $div_check = nearest_odd_half_wave($div_space_ft, $wav_half_ft);
 
   if ($div_check % 2 == 0) {
     $div_check--;
+	$div_check = ($div_check <= 1) ? 1 : ($div_check - 1);
   }
 
   $div_space_ft = sprintf "%.2f", $div_check * $wav_half_ft;
@@ -1817,215 +1924,69 @@ print "<!-- " . (" " x 2048) . " -->\n";
 
 ## Attempt to Get the State from the TX LAT/LON
 #
-my $geocoder  = Geo::Coder::OSM->new(
-  ua => LWP::UserAgent->new(timeout => 5, agent => 'GBPPR-PathAnalysis/3.0')
+my %STATE_ABBR = (
+  'Alabama' => 'AL', 'Alaska' => 'AK', 'Arizona' => 'AZ', 'Arkansas' => 'AR',
+  'California' => 'CA', 'Colorado' => 'CO', 'Connecticut' => 'CT', 'Delaware' => 'DE',
+  'District of Columbia' => 'DC', 'Florida' => 'FL', 'Georgia' => 'GA', 'Hawaii' => 'HI',
+  'Idaho' => 'ID', 'Illinois' => 'IL', 'Indiana' => 'IN', 'Iowa' => 'IA',
+  'Kansas' => 'KS', 'Kentucky' => 'KY', 'Louisiana' => 'LA', 'Maine' => 'ME',
+  'Maryland' => 'MD', 'Massachusetts' => 'MA', 'Michigan' => 'MI', 'Minnesota' => 'MN',
+  'Mississippi' => 'MS', 'Missouri' => 'MO', 'Montana' => 'MT', 'Nebraska' => 'NE',
+  'Nevada' => 'NV', 'New Hampshire' => 'NH', 'New Jersey' => 'NJ', 'New Mexico' => 'NM',
+  'New York' => 'NY', 'North Carolina' => 'NC', 'North Dakota' => 'ND', 'Ohio' => 'OH',
+  'Oklahoma' => 'OK', 'Oregon' => 'OR', 'Pennsylvania' => 'PA', 'Rhode Island' => 'RI',
+  'South Carolina' => 'SC', 'South Dakota' => 'SD', 'Tennessee' => 'TN', 'Texas' => 'TX',
+  'Utah' => 'UT', 'Vermont' => 'VT', 'Virginia' => 'VA', 'Washington' => 'WA',
+  'West Virginia' => 'WV', 'Wisconsin' => 'WI', 'Wyoming' => 'WY',
 );
-my $result_tx = $geocoder->reverse_geocode(lat => $LAT1, lon => $LON1_geo);
-my $result_rx = $geocoder->reverse_geocode(lat => $LAT2, lon => $LON2_geo);
 
-if ($result_rx) {
-  # Get RX sites stats from OSM
-  $country_rx = $result_rx->{address}{country};
-  $state_rx   = $result_rx->{address}{state};
-  $city_rx    = $result_rx->{address}{city};
-  $county_rx  = $result_rx->{address}{county};
-}
+# Build a reverse lookup set of valid 2-letter codes: { AL => 1, AK => 1, ... }
+my %VALID_STATE = map { $_ => 1 } values %STATE_ABBR;
+
+my ($result_tx, $result_rx);
+eval {
+  my $geocoder = Geo::Coder::OSM->new(ua => LWP::UserAgent->new(timeout => 5, agent => 'GBPPR-PathAnalysis/3.10'));
+  $result_tx = $geocoder->reverse_geocode(lat => $LAT1, lon => $LON1_geo);
+  $result_rx = $geocoder->reverse_geocode(lat => $LAT2, lon => $LON2_geo);
+};
+warn "OSM reverse_geocode error: $@" if $@;
+
+$country_tx //= "";
+$country_rx //= "";
 
 if ($result_tx) {
-  # Get TX sites stats from OSM
-  $country_tx = $result_tx->{address}{country};
-  $state_tx   = $result_tx->{address}{state};
-  $city_tx    = $result_tx->{address}{city};
-  $county_tx  = $result_tx->{address}{county};
+  $country_tx = $result_tx->{address}{country} // "";
+  $state_tx   = $result_tx->{address}{state}   // "";
+  $city_tx    = $result_tx->{address}{city}    // "";
+  $county_tx  = $result_tx->{address}{county}  // "";
 }
 else {
-  # Get user supplied state
+  $geo //= "";
   $geo =~ tr/A-Z//csd;
-  $state_tx = $geo;
+  $state_tx   = $geo if $geo ne "";
+  $country_tx = "United States" if $VALID_STATE{$geo};
 }
 
-if (!$county_tx) { 
-  $county_tx = "N/A";
-}
-  
-if (!$state_tx) {
-  $state_tx = "N/A";
-} 
-
-if (!$city_tx) {
-  $city_tx = $county_tx;
+if ($result_rx) {
+  $country_rx = $result_rx->{address}{country} // "";
+  $state_rx   = $result_rx->{address}{state}   // "";
+  $city_rx    = $result_rx->{address}{city}    // "";
+  $county_rx  = $result_rx->{address}{county}  // "";
 }
 
-if (!$county_rx) {
-  $county_rx = "N/A";
-}
+$county_tx ||= "N/A";
+$state_tx  ||= "N/A";
+$city_tx   ||= $county_tx;
 
-if (!$state_rx) {
-  $state_rx = "N/A";
-}
+$county_rx ||= "N/A";
+$state_rx  ||= "N/A";
+$city_rx   ||= $county_rx;
 
-if (!$city_rx) {
-  $city_rx = $county_rx;
-}
+$state_name_tx = $STATE_ABBR{$state_tx // ""} || ($VALID_STATE{$state_tx // ""} ? $state_tx : "NONE");
 
-## Convert State Names to 2-Letter Postal Codes
-# 
-if ($state_tx eq "Alabama") {
-  $state_name_tx = "AL";
-}
-elsif ($state_tx eq "Alaska") {
-  $state_name_tx = "AK";
-}
-elsif ($state_tx eq "Arizona") {
-  $state_name_tx = "AZ";
-}
-elsif ($state_tx eq "Arkansas") {
-  $state_name_tx = "AR";
-} 
-elsif ($state_tx eq "California") {
-  $state_name_tx = "CA";
-}
-elsif ($state_tx eq "Colorado") { 
-  $state_name_tx = "CO";
-}
-elsif ($state_tx eq "Connecticut") {
-  $state_name_tx = "CT";
-}
-elsif ($state_tx eq "Delaware") {
-  $state_name_tx = "DE";
-}
-elsif ($state_tx eq "District of Columbia") {
-  $state_name_tx = "DC";
-}
-elsif ($state_tx eq "Florida") {
-  $state_name_tx = "FL";
-}
-elsif ($state_tx eq "Georgia") {
-  $state_name_tx = "GA";
-}
-elsif ($state_tx eq "Hawaii") { 
-  $state_name_tx = "HI";
-}
-elsif ($state_tx eq "Idaho") {
-  $state_name_tx = "ID";
-}
-elsif ($state_tx eq "Illinois") {
-  $state_name_tx = "IL";
-}
-elsif ($state_tx eq "Indiana") {
-  $state_name_tx = "IN";
-}
-elsif ($state_tx eq "Iowa") {
-  $state_name_tx = "IA";
-}
-elsif ($state_tx eq "Kansas") {
-  $state_name_tx = "KS";
-}
-elsif ($state_tx eq "Kentucky") {
-  $state_name_tx = "KY";
-}
-elsif ($state_tx eq "Louisiana") {
-  $state_name_tx = "LA";
-}
-elsif ($state_tx eq "Maine") {
-  $state_name_tx = "ME";
-}
-elsif ($state_tx eq "Maryland") {
-  $state_name_tx = "MD";
-}
-elsif ($state_tx eq "Massachusetts") {
-  $state_name_tx = "MA";
-}
-elsif ($state_tx eq "Michigan") {
-  $state_name_tx = "MI";
-}
-elsif ($state_tx eq "Minnesota") {
-  $state_name_tx = "MN";
-}
-elsif ($state_tx eq "Mississippi") {
-  $state_name_tx = "MS";
-}
-elsif ($state_tx eq "Missouri") {
-  $state_name_tx = "MO";
-}
-elsif ($state_tx eq "Montana") {
-  $state_name_tx = "MT";
-}
-elsif ($state_tx eq "Nebraska") {
-  $state_name_tx = "NE";
-}
-elsif ($state_tx eq "Nevada") {
-  $state_name_tx = "NV";
-}
-elsif ($state_tx eq "New Hampshire") {
-  $state_name_tx = "NH";
-}
-elsif ($state_tx eq "New Jersey") {
-  $state_name_tx = "NJ";
-}
-elsif ($state_tx eq "New Mexico") {
-  $state_name_tx = "NM";
-}
-elsif ($state_tx eq "New York") {
-  $state_name_tx = "NY";
-}
-elsif ($state_tx eq "North Carolina") {
-  $state_name_tx = "NC";
-}
-elsif ($state_tx eq "North Dakota") {
-  $state_name_tx = "ND";
-}
-elsif ($state_tx eq "Ohio") {
-  $state_name_tx = "OH";
-}
-elsif ($state_tx eq "Oklahoma") {
-  $state_name_tx = "OK";
-}
-elsif ($state_tx eq "Oregon") {
-  $state_name_tx = "OR";
-}
-elsif ($state_tx eq "Pennsylvania") {
-  $state_name_tx = "PA";
-}
-elsif ($state_tx eq "Rhode Island") {
-  $state_name_tx = "RI";
-}
-elsif ($state_tx eq "South Carolina") {
-  $state_name_tx = "SC";
-}
-elsif ($state_tx eq "South Dakota") {
-  $state_name_tx = "SD";
-}
-elsif ($state_tx eq "Tennessee") {
-  $state_name_tx = "TN";
-}
-elsif ($state_tx eq "Texas") {
-  $state_name_tx = "TX";
-}
-elsif ($state_tx eq "Utah") {
-  $state_name_tx = "UT";
-}
-elsif ($state_tx eq "Vermont") {
-  $state_name_tx = "VT";
-}
-elsif ($state_tx eq "Virginia") {
-  $state_name_tx = "VA";
-}
-elsif ($state_tx eq "Washington") {
-  $state_name_tx = "WA";
-}
-elsif ($state_tx eq "West Virginia") {
-  $state_name_tx = "WV";
-}
-elsif ($state_tx eq "Wisconsin") {
-  $state_name_tx = "WI";
-}
-elsif ($state_tx eq "Wyoming") {
-  $state_name_tx = "WY";
-}
-else {
-  $state_name_tx = "NONE";
-}
+# eval { ... }; acts like try in other languages - any die inside it is caught and placed in $@ instead of crashing the CGI script.
+# //= ("defined-or assignment") assigns a default only if the variable is undef (unlike ||=, which also overwrites 0 and "").
+# map { $_ => 1 } values %STATE_ABBR creates a fast lookup hash in one line, replacing a 100-line if/elsif chain.
 
 ## City/County Data for SPLAT!
 #
@@ -2108,7 +2069,7 @@ if ($country_tx eq "United States") {
 
 	  for my $name ($cities, $counties) {
 		# Check for valid $cities, $counties filenames/directories.
-        die "Invalid directory name" unless defined $name && $name =~ /\A[A-Za-z0-9_-]+\z/;
+		die "Invalid boundary filename" unless defined $name && $name =~ /\A[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\z/;
       }
 
 	  run_command(
@@ -2304,7 +2265,7 @@ if ($country_tx eq "United States") {
 
     for my $name ($cities, $counties) {
       # Check for valid $cities, $counties filenames/directories.
-      die "Invalid directory name" unless defined $name && $name =~ /\A[A-Za-z0-9_-]+\z/;
+	  die "Invalid boundary filename" unless defined $name && $name =~ /\A[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\z/;
     }
 
     if ($do_div eq "no") {
@@ -2811,6 +2772,7 @@ if ($country_tx eq "United States") {
   push @bg_jobs, sub { render_topo_path_map("TopoMap.png", $LAT1, $LON1_geo, $LAT2, $LON2_geo, $tx_name, $rx_name, "$tx_name to $rx_name (Distance: $dist_mi mi)"); };
   push @bg_jobs, sub { run_splat_topo("${hd_flag}-t rx.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap2 -sc -png -imperial -itwom -d $s_dir", "$rx_name Omnidirectional ITWOM Path Loss"); };
   push @bg_jobs, sub { run_splat_topo("${hd_flag}-t tx.qth rx.qth -c $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LOSMap -sc -png -imperial -d $s_dir", "Line-of-Sight ($tx_name / $rx_name)"); };
+
   if ($do_div eq "yes") {
     push @bg_jobs, sub { run_splat_topo("${hd_flag}-t rx-div.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap-div -sc -png -imperial -itwom -d $s_dir", "$rx_div_name Omnidirectional ITWOM Path Loss"); };
     push @bg_jobs, sub { run_splat_topo("${hd_flag}-t tx.qth rx-div.qth -c $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LOSMap-div -sc -png -imperial -d $s_dir", "Line-of-Sight ($tx_name / $rx_div_name)"); };
@@ -2820,6 +2782,7 @@ else {
   push @bg_jobs, sub { system("$splat -t tx.qth -L $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap1 -sc -png -imperial -itwom -d $splatdir >/dev/null 2>&1"); };
   push @bg_jobs, sub { system("$splat -t rx.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap2 -sc -png -imperial -itwom -d $splatdir >/dev/null 2>&1"); };
   push @bg_jobs, sub { system("$splat -t tx.qth rx.qth -c $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LOSMap -sc -png -imperial -d $splatdir >/dev/null 2>&1"); };
+
   if ($do_div eq "yes") {
     push @bg_jobs, sub { system("$splat -t rx-div.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LossMap-div -sc -png -imperial -itwom -d $splatdir >/dev/null 2>&1"); };
     push @bg_jobs, sub { system("$splat -t tx.qth rx-div.qth -c $tx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -o LOSMap-div -sc -png -imperial -d $splatdir >/dev/null 2>&1"); };
@@ -3137,7 +3100,7 @@ if ($do_lidar eq "yes" && $country_tx eq "United States" && (!defined $lidar_max
     my $k_arg  = ($k_str eq "Infinity") ? 0 : $k_dec;
     open(STDOUT, ">", "lidar.log");
     open(STDERR, ">&STDOUT");
-    run_command(
+    system(
       $lidar_python, $lidar_script,
       "--lat1", $LAT1, "--lon1", $LON1_geo,
       "--lat2", $LAT2, "--lon2", $LON2_geo,
@@ -3315,11 +3278,14 @@ my $min_fres_color = ($min_fres_pct >= 60) ? "green" : "red";
 my $min_fres_stat  = ($min_fres_pct >= 60) ? "Pass (&ge; 60%)" : "Obstructed (&lt; 60%)";
 my ($min_lulc_str, $min_lulc_at, $min_lulc_color) = ("N/A", "", "blue");
 
-#render_path_profile("PathProfile1.png", "profile1.gp", "reference1.gp", "curvature1.gp", "elevation-clutter1.gp", $rx_name, $tx_name, $AZLP);
-
-if ($do_div eq "yes") {
-  render_path_profile("PathProfile1-div.png", "profile1-div.gp", "reference1-div.gp", "curvature1-div.gp", "elevation-clutter1-div.gp", $rx_div_name, $tx_name, $AZLP);
-}
+# Reverse RX -> TX Plots
+#
+#if ($do_div eq "yes") {
+#  render_path_profile("PathProfile1-div.png", "profile1-div.gp", "reference1-div.gp", "curvature1-div.gp", "elevation-clutter1-div.gp", $rx_div_name, $tx_name, $AZLP);
+#}
+#else {
+#  render_path_profile("PathProfile1.png", "profile1.gp", "reference1.gp", "curvature1.gp", "elevation-clutter1.gp", $rx_name, $tx_name, $AZLP)
+#}
 
 ## Plot Terrain Profile
 #
@@ -3410,22 +3376,59 @@ open(F, ">", "splat2.gp") or die "Can't open splat2.gp: $!\n";
     # Do clutter
 	if ($do_div eq "yes") {
       # Do clutter and diversity antenna
-      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"reference2-div.gp\" title \"Div. Reference Path\" with line lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", "
+	        . "\"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", "
+			. "\"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", "
+			. "\"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, "
+			. "\"reference2-div.gp\" title \"Div. Reference Path\" with line lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, "
+			. "\"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
     }
 	elsif ($do_div eq "no") {
 	  # Do clutter, no diversity antenna
-	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, \"path-loss.gp\" title 'Path Loss' axes x1y2 lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", "
+	        . "\"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", "
+			. "\"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", "
+			. "\"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"clutter.gp\" title \"$gc_ft ft Additional Ground Clutter\" with lines lt 1 lw 2 linecolor rgb 'black' dashtype 3, "
+			. "\"path-loss.gp\" title 'Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
 	}
   }
   elsif ($clutter == 0) {
     # No clutter
     if ($do_div eq "yes") {
 	  # No clutter, but with diversity antenna
-      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"reference2-div.gp\" title \"Div. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, \"fresnel-div-nth.gp\" smooth csplines title \"Div. $fres% First Fresnel Zone\" lt 1 lw 1 linecolor rgb \"red\" dashtype 5, \"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+      print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", "
+	        . "\"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", "
+			. "\"reference.gp\" title \"Pri. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", "
+			. "\"fresnel_smooth.gp\" using 1:2 title \"Pri. First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2:3 title \"Pri. $fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"reference2-div.gp\" title \"Div. Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\" dashtype 5, "
+			. "\"fresnel-div-nth.gp\" smooth csplines title \"Div. $fres% First Fresnel Zone\" lt 1 lw 1 linecolor rgb \"red\" dashtype 5, "
+			. "\"path-loss.gp\" title 'Pri. Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
      }
 	 elsif ($do_div eq "no") {
 	  # No clutter, no diversity antenna
-	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", \"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", \"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", \"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", \"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", \"path-loss.gp\" title 'Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
+	  print F "plot \"profile-terr.gp\" title \"$k_str Earth Terrain Profile\" with filledcurves above fc \"grey80\", "
+	        . "\"profile-k.gp\" title \"1/1 Earth Terrain Profile\" with filledcurves above fc \"#8B5A2B\", "
+			. "\"reference.gp\" title \"Reference Path\" with lines lt 1 lw 2.2 linecolor rgb \"blue\", "
+			. "\"fresnel_smooth.gp\" using 1:2 title \"First Fresnel Zone\" with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"green\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2:3 title \"$fres% First Fresnel Zone\" with filledcurves fs transparent solid 0.15 noborder lc rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:2 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"fresnel_nth_smooth.gp\" using 1:3 notitle with lines lt 1 lw 1.2 linecolor rgb \"red\", "
+			. "\"path-loss.gp\" title 'Path Loss' axes x1y2 with lines lw 1 linecolor rgb \"dark-grey\" dashtype 7\n";
      }
   }
 close F;
@@ -3441,10 +3444,11 @@ system($gnuplot, "splat2.gp");
 ## Calculate Terrain Roughness Factor
 #
 # Open raw terrain elevation profile which doesn't have K-factor correction
+
 open(TER, "<", "profile-k.gp") or die "Can't open file profile-k.gp: $!\n";
 while (<TER>) {
   chomp;
-  ($ter_dist, $ter_elev) = split;
+  (undef, $ter_elev) = split;
   push(@ELEV_ARRAY, $ter_elev);
 }
 close TER;
@@ -3974,7 +3978,7 @@ sub Cable {
 	  $cab_desc2 = "Andrew HELIAX HJ5-50<br>7/8\" Air Dielectric";
 	}
 	else {
-      $loss_per_foot =  3;
+      $loss_per_foot =  5;
       $loss_per_meter = $loss_per_foot * 3.2808399;
 	  $cab_desc1 = "<a href=\"$pdfdir/HJ5-50.pdf\" target=\"_blank\">Andrew HELIAX HJ5-50</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "Andrew HELIAX HJ5-50<br>Exceeds Frequency Limit";
@@ -4411,7 +4415,7 @@ sub Cable {
     else {
       $loss_per_foot = 10;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/EW77.pdf\" target=\"_blank\">Andrew HELIAX EWP77</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/EWP77.pdf\" target=\"_blank\">Andrew HELIAX EWP77</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "Andrew HELIAX EWP77<br>Exceeds Frequency Limit";
     }
   }
@@ -4918,7 +4922,7 @@ sub Cable {
     else {
       $loss_per_foot = 15;
       $loss_per_meter = $loss_per_foot * 3.2808399;
-      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\" target=\"_blank\">RFS FLEXWELL ES46</a><br>Exceeds Frequency Limit";
+      $cab_desc1 = "<a href=\"$pdfdir/ESP46.pdf\" target=\"_blank\">RFS FLEXWELL ESP46</a><br>Exceeds Frequency Limit";
       $cab_desc2 = "RFS FLEXWELL ESP46<br>Exceeds Frequency Limit";
     }
   }
@@ -5216,20 +5220,25 @@ sub Cable {
 	  $val1 = "feet";
     }
 
-  $val1 = (defined $val1 && $val1 eq "meters") ? "meters" : "feet";
+    $val1 = (defined $val1 && $val1 eq "meters") ? "meters" : "feet";
 
-  if ($val1 eq "meters") {
-    $loss_per_meter = $val2 / 100;
-    $loss_per_foot = $loss_per_meter / 3.2808399;
-	$cab_desc1 = "User Supplied";
-	$cab_desc2 = "User Supplied";
-   }
-   elsif ($val1 eq "feet") {
-     $loss_per_foot =  $val2 / 100;
-     $loss_per_meter = $loss_per_foot * 3.2808399;
-	 $cab_desc1 = "User Supplied";
-	 $cab_desc2 = "User Supplied";
-   }
+    if ($val1 eq "meters") {
+      $loss_per_meter = $val2 / 100;
+      $loss_per_foot  = $loss_per_meter / 3.2808399;
+    }
+    else {
+      $loss_per_foot  = $val2 / 100;
+      $loss_per_meter = $loss_per_foot * 3.2808399;
+    }
+    $cab_desc1 = "User Supplied";
+    $cab_desc2 = "User Supplied";
+  }
+  else {
+    $loss_per_foot  = 0;
+    $loss_per_meter = 0;
+    $cab_desc1      = "Unknown Cable (" . html_esc($val // "None") . ")";
+    $cab_desc2      = "Unknown Cable";
+    warn "Cable(): unrecognized cable type '" . ($val // "") . "'\n";
   }
 }
 
@@ -5918,29 +5927,24 @@ $dir_db_floor = -200 if $dir_db_floor < -200;
 $dir_db_floor =   40 if $dir_db_floor >   40;
 
 my $dir_job = sub {
+  open(STDOUT, ">", "/dev/null");
+  open(STDERR, ">&STDOUT");
   if ($country_tx eq "United States") {
     my $hd_flag = ($quality eq "High / Slow") ? "-hd " : "";
     my $s_dir   = ($quality eq "High / Slow") ? $splatdirhd : $splatdir;
-    run_splat_topo("${hd_flag}-t tx-dir.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -dbm -db $dir_db_floor -o DirMap -sc -png -imperial -itwom -d $s_dir", "$tx_name - Directional Rx Power (dBm)   $dir_bw_note   Azimuth: $AZSP°");
+	run_splat_topo(
+      "${hd_flag}-t tx-dir.qth -L $rx_ant_ht_ft -m $k -R $pathdist -gc $gc_ft -dbm -db $dir_db_floor -o DirMap -sc -png -imperial -itwom -d $s_dir",
+      "$tx_name - Directional Rx Power (dBm)   $dir_bw_note   Azimuth: $AZSP°"
+    );
   }
   else {
-    run_command(
-      $splat, 
-	  "-t", "tx-dir.qth",
-	  "-L", $rx_ant_ht_ft,
-	  "-m", $k, 
-	  "-R", $pathdist, 
-	  "-gc", $gc_ft, 
-	  "-dbm", 
-	  "-db", $dir_db_floor, 
-	  "-o", "DirMap", 
-	  "-sc", 
-	  "-png", 
-	  "-imperial", 
-	  "-itwom", 
-	  "-kml", 
-	  "-d", $splatdir
-    );
+    eval {
+      run_command(
+        $splat, "-t", "tx-dir.qth", "-L", $rx_ant_ht_ft, "-m", $k,
+        "-R", $pathdist, "-gc", $gc_ft, "-dbm", "-db", $dir_db_floor,
+        "-o", "DirMap", "-sc", "-png", "-imperial", "-itwom", "-kml", "-d", $splatdir);
+    };
+    warn "DirMap splat failed: $@" if $@;
   }
 };
 
@@ -7132,7 +7136,7 @@ $gr_m = ($dist_km ** 2) / (4 * $ae * (($tx_ant_ht_ov_m / 1000) + ($rx_ant_ht_ov_
 $gr_c = abs($tx_ant_ht_ov_m - $rx_ant_ht_ov_m) / ($tx_ant_ht_ov_m + $rx_ant_ht_ov_m);        
 
 $gr_x = ((3 * $gr_c) / 2) * sqrt(($gr_m * 3) / (($gr_m + 1) ** 3));
-$gr_y = cos((pi / 3) + (1 / 3) * acos($gr_x));
+$gr_y = cos((pi / 3) + (1 / 3) * safe_acos($gr_x));
 $gr_b = (2 * sqrt(($gr_m + 1) / ($gr_m * 3))) * $gr_y;
 
 $graze    = (($tx_ant_ht_ov_m + $rx_ant_ht_ov_m) / $dist_km) * ((1 - $gr_m) * (1 + ($gr_b ** 2)));
@@ -7197,7 +7201,7 @@ elsif ($rx_ant_ht_m > $tx_ant_ht_m) {
 
 $C = ($h1 - $h2) / ($h1 + $h2);
 $M = (($dist_km * 1000) ** 2) / (4 * 6378137 * $k * ($h1 + $h2));
-$B = (2 * sqrt(($M + 1) / (3 * $M))) * (cos((pi / 3) + ((1 / 3) * acos(((3 * $C) / 2) * sqrt((3 * $M) / (($M + 1) ** 3))))));
+$B = (2 * sqrt(($M + 1) / (3 * $M))) * (cos((pi / 3) + ((1 / 3) * safe_acos(((3 * $C) / 2) * sqrt((3 * $M) / (($M + 1) ** 3))))));
 $d1 = (($dist_km * 1000) / 2) * (1 + $B);
 $d2 = ($dist_km * 1000) - $d1;
 
@@ -7443,6 +7447,8 @@ print "<script>document.getElementById('status_msg').textContent='Analyzing NLCD
 
 ## National Land Cover Map - Experimental / Requires 'ptelev' and NLCD 2021 data from the FCC's TVStudy program
 #
+$do_template = "no";
+
 if ($do_lulc eq "yes" && $country_tx eq "United States") {
 
   $LULC_LAT1 = abs($LAT1);
@@ -7644,8 +7650,6 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
   $ht_crop_val   =~ tr/A-Za-z//csd;
   $ht_wood_val   =~ tr/A-Za-z//csd;
   $ht_hrbwet_val =~ tr/A-Za-z//csd;
-
-  $do_template = "no";
 
   if ($land_clutter eq "Yes") {
     $do_template = "yes";
@@ -7975,13 +7979,11 @@ if ($do_lulc eq "yes" && $country_tx eq "United States") {
         $graze_elev_ft = "N/A";
       }
 
-      $graze_elev_ft = sprintf "%.2f", $graze_elev * 3.2808399;
-	  
-	   my $graze_land = "";
-        if (open(my $ph, "-|", "lib/ptelev", "15", $lat, $lon, 2021)) {
-          chomp($graze_land = <$ph> // "");
-          close $ph;
-        }
+	  #my $graze_land = "";
+	  #  if (open(my $ph, "-|", "lib/ptelev", "15", $lat, $lon, 2021)) {
+	  #chomp($graze_land = <$ph> // "");
+	  #    close $ph;
+	  #  }
  
 	  #print F "set arrow from 0,$tx_ant_ht_ov_ft to $grazing_dis_mi,$graze_elev_ft nohead lw 1 lt 0 dashtype 3\n";
 	  #print F "set arrow from $grazing_dis_mi,$graze_elev_ft to $dist_mi,$rx_ant_ht_ov_ft nohead lw 1 lt 0 dashtype 3\n";
@@ -8530,7 +8532,9 @@ elsif ($country_tx ne "United States") {
 
 ## Terrain Specular Reflection Scanner & Test Plots (-ref.png)
 #
+# Initialize alongside $refl_summary so it is never undef:
 my $refl_summary    = "None (no unobstructed specular ground reflection in K=[0.67..1.33])";
+my $refl_summary_file = $refl_summary;
 my $refl_color      = "green";
 my $refl_phase_html = "N/A";
 my $refl_los_html   = "N/A";
@@ -8735,13 +8739,13 @@ if (open(my $rk_fh, "<", "profile-k.gp")) {
 my $format_los_leg = sub {
   my ($label, $is_clr, $min_ft) = @_;
   if ($min_ft >= 999998) {
-    return "$label: <font color=\"red\">Clear</font>";
+    return "$label: <font color=\"red\">Clear (Multipath Active)</font>";
   }
   elsif ($is_clr) {
-    return sprintf("%s: <font color=\"red\">Clear</font> (+%.1f ft)", $label, $min_ft);
+    return sprintf("%s: <font color=\"red\">Clear (Multipath Active)</font> (+%.1f ft)", $label, $min_ft);
   }
   else {
-    return sprintf("%s: <font color=\"green\">Blocked</font> (%.1f ft)", $label, $min_ft);
+    return sprintf("%s: <font color=\"green\">Blocked (Shielded)</font> (%.1f ft)", $label, $min_ft);
   }
 };
 
@@ -8777,7 +8781,7 @@ if (defined $refl_best) {
   my $rlc_s  = $refl_best->{lc};
   $refl_point = $rd1_s;
 
-  $refl_summary    = "$rd1_s mi ($rlc_s)&nbsp;&bull;&nbsp;K = $rks_s&nbsp;&bull;&nbsp;Fresnel N = $rn_s&nbsp;&bull;&nbsp;&rho;<sub>eff</sub> = $rrho_s&nbsp;&bull;&nbsp;Fade: $rf_s dB";
+  $refl_summary      = "$rd1_s mi ($rlc_s)&nbsp;&bull;&nbsp;K = $rks_s&nbsp;&bull;&nbsp;Fresnel N = $rn_s&nbsp;&bull;&nbsp;&rho;<sub>eff</sub> = $rrho_s&nbsp;&bull;&nbsp;Fade: $rf_s dB";
   $refl_summary_file = "$rd1_s mi ($rlc_s)&nbsp;&bull;&nbsp;K = $rks_s&nbsp;&bull;&nbsp;Fresnel N = $rn_s&nbsp;&bull;&nbsp;<font face=\"Symbol\">r</font><sub>eff</sub> = $rrho_s&nbsp;&bull;&nbsp;Fade: $rf_s dB";
 
   $refl_color      = ($refl_best->{fade_db} <= -3.0) ? "red" : "blue";
@@ -8841,7 +8845,8 @@ else {
   if (defined $refl_fallback) {
     my $rd1_s = sprintf "%.2f", $refl_fallback->{d1};
     my $rks_s = sprintf "%.2f", $refl_fallback->{k_spec};
-    $refl_summary    = "Blocked Specular Candidate at $rd1_s mi ($refl_fallback->{lc}, K=$rks_s)";
+    $refl_summary      = "Blocked Specular Candidate at $rd1_s mi ($refl_fallback->{lc}, K=$rks_s)";
+	$refl_summary_file = $refl_summary;
     $refl_color      = "green";
     $refl_phase_html = $format_phase_info->($refl_fallback->{n_fres}, $refl_fallback->{surf_phase_deg});
     $refl_los_html   = $format_los_leg->("TX &rarr; Refl", $refl_fallback->{leg1_clear}, $refl_fallback->{leg1_min_ft})
@@ -10418,7 +10423,7 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<font face=\"Helvetica\"><font size=\"-1\">\n";
 
   print F "<table border=\"1\" cellspacing=\"0\" cellpadding=\"2\" width=\"100%\">\n";
-  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"4\"><b>Link Budget Summary: $h_project</b></font></td></tr>\n";
+  print F "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"2\"><font size=\"4\"><b>Link Budget Summary: $h_project</b></font></td></tr>\n";
   print F "<tr><td align=\"right\" width=\"45%\"><b>Path Distance &amp; True Bearings</b></td><td><font color=\"blue\">$dist_mi</font> miles&nbsp;&nbsp;(<font color=\"blue\">$dist_km</font> km)<br>$tx_name --&gt; $rx_name: <font color=\"blue\">$AZSP</font>&deg; / $rx_name --&gt; $tx_name: <font color=\"blue\">$AZLP</font>&deg;</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Worst-Case Terrain Fresnel Clearance</b></td><td><font color=\"$min_fres_color\">$min_fres_str</font> at <font color=\"blue\">$min_fres_at</font>&nbsp;&nbsp;(<font color=\"$min_fres_color\">$min_fres_stat</font>)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Worst-Case Terrain Reflection</b></td><td><font color=\"$refl_color\">$refl_summary_file</font></td></tr>\n";
@@ -10441,10 +10446,10 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
     print F "<tr><td align=\"right\"><b>(3DEP LiDAR) Worst-Case Fresnel Clearance</b></td><td bgcolor=\"#BBCCBB\"><font color=\"$lidar_fres_color\">$lidar_fres_str</font> at <font color=\"blue\">$lidar_fres_at</font>&nbsp;&nbsp;(<font color=\"$lidar_fres_color\">$lidar_fres_stat</font> - $lidar_fres_detail)<br>$lidar_clutter_str</td></tr>\n";
   }
 
-  print F "<tr><td align=\"right\"><b>ITU-R P.526-15 Terrain Diffraction</b></td><td>Delta-Bullington: <font color=\"$p526_terr_color\">$p526_terr_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_terr_ke_str</font> dB (v=$p526_terr_nu_str at $p526_terr_mi_str mi)<br>Sub-Refractive K=2/3; Delta-Bullington: <font color=\"blue\">$p526_terr_k23_str dB</font></td></tr>\n";
+  print F "<tr><td align=\"right\"><b>ITU-R P.526-15 Terrain Diffraction</b></td><td>Delta-Bullington: <font color=\"$p526_terr_color\">$p526_terr_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_terr_ke_str</font> dB (v=$p526_terr_nu_str at $p526_terr_mi_str mi)<br>Sub-Refractive K=2/3 Delta-Bullington: <font color=\"blue\">$p526_terr_k23_str dB</font></td></tr>\n";
 
   if ($has_lidar) {
-    print F "<tr><td align=\"right\"><b>ITU-R P.526-15 3DEP LiDAR Diffraction</b></td><td bgcolor=\"#BBCCBB\">Delta-Bullington: <font color=\"$p526_lidar_color\">$p526_lidar_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_lidar_ke_str</font> dB (v=$p526_lidar_nu_str at $p526_lidar_mi_str mi)<br>Sub-Refractive K=2/3; Delta-Bullington: <font color=\"blue\">$p526_lidar_k23_str dB</font></td></tr>\n";
+    print F "<tr><td align=\"right\"><b>ITU-R P.526-15 3DEP LiDAR Diffraction</b></td><td bgcolor=\"#BBCCBB\">Delta-Bullington: <font color=\"$p526_lidar_color\">$p526_lidar_str dB</font>&nbsp;&nbsp;|&nbsp;&nbsp;Single Knife-Edge: <font color=\"blue\">$p526_lidar_ke_str</font> dB (v=$p526_lidar_nu_str at $p526_lidar_mi_str mi)<br>Sub-Refractive K=2/3 Delta-Bullington: <font color=\"blue\">$p526_lidar_k23_str dB</font></td></tr>\n";
   }
 
   ($sub_lidar_html_file = $sub_lidar_html) =~ s/&frac23;/2\/3/g;
@@ -10598,7 +10603,7 @@ open(F, ">", "index2.html") or die "Can't open index2.html: $!\n" ;
   print F "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Received Signal Level</b></td><td><font color=\"blue\">$rx_div_pwr_itm</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$rx_div_pwr_itm_uvolt</font> &micro;V)</td><td bgcolor=\"#BBCCBB\"><font color=\"blue\">$rx_div_pwr_itm_rain</font> dBm&nbsp;&nbsp;(<font color=\"blue\">$rx_div_pwr_itm_rain_uvolt</font> &micro;V)</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Thermal Fade Margin</b></td><td><font color=\"$div_tfm_color\">$div_tfm_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$div_tfm_color_rain\">$div_tfm_itm_rain</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Free-Space Loss Composite Fade Margin</b></td><td><font color=\"$cmp_fs_color\">$cmp_fs</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_fs_rain_color\">$cmp_fs_rain</font> dB</td></tr>\n";
-  print F "<tr><td align=\"right\"><b>Non-Diverstiy ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_itm_color\">$cmp_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_itm_rain_color\">$cmp_itm_rain</font> dB</td></tr>\n";
+  print F "<tr><td align=\"right\"><b>Non-Diversity ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_itm_color\">$cmp_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_itm_rain_color\">$cmp_itm_rain</font> dB</td></tr>\n";
   print F "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Loss Composite Fade Margin</b></td><td><font color=\"$cmp_div_itm_color\">$cmp_div_itm</font> dB</td><td bgcolor=\"#BBCCBB\"><font color=\"$cmp_div_itm_rain_color\">$cmp_div_itm_rain</font> dB</td></tr>\n";
   print F "</table>\n<!-- PAGE BREAK -->\n";
 
@@ -10800,11 +10805,11 @@ open(F, ">", "index5.html") or die "Can't open index5.html: $!\n" ;
   print F "<center>\n";
   print F "<p><img src=\"TopoMap.png\" height=\"480\" width=\"640\"><br><b>General Coverage Topographical Map<br>$h_country_tx ($h_city_tx, $h_state_tx)</b></p>\n";
   if ($do_div eq "no") {
-    print F "<p><img src=\"LOSMap.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b></p>\n";
+    print F "<p><img src=\"LOSMap.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b></p>\n";
   }
   elsif ($do_div eq "yes") {
-  print F "<p><img src=\"LOSMap.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b></p>\n";
-  print F "<p><img src=\"LOSMap-div.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_div_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_div_name</font></b></p>\n";
+  print F "<p><img src=\"LOSMap.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b></p>\n";
+  print F "<p><img src=\"LOSMap-div.png\" height=\"480\" width=\"640\"><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_div_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_div_name</font></b></p>\n";
   }
   print F "<p><img src=\"LossMap1.png\" height=\"480\" width=\"640\"><br><b>Approximate Omnidirectional ITWOM Path Loss Coverage at $tx_name</b></p>\n";
    print F "<p><img src=\"DirMap.png\" height=\"480\" width=\"640\"><br><b>Directional ITWOM Received Power Coverage (Isotropic, dBm) at $tx_name</b></p>\n";
@@ -11090,7 +11095,7 @@ print "<tr><td align=\"right\"><b>Space Diversity ITWOMv3 Loss Composite Fade Ma
 print "</table><br><br>\n";
 
 print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
-print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Vertical Space Diversity Antenna Parameters</b></font></td></tr>\n";
+print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"2\"><font size=\"5\"><b>Vertical Space Diversity Antenna Parameters</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Specifications</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>$rx_name&nbsp;&nbsp;(RX-DIV)</b></td></tr>\n";
 print "<tr><td align=\"right\"><b>Local Ground Elevation (AMSL)</b></td><td><font color=\"blue\">$rx_elv_ft</font> feet&nbsp;&nbsp;(<font color=\"blue\">$rx_elv_m</font> meters)</td></tr>\n";
@@ -11119,7 +11124,7 @@ print "</table><br><br>\n";
 
 # AAA
 print "<table border=\"1\" cellspacing=\"0\" cellpadding=\"8\" width=\"70%\">\n";
-print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"4\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
+print "<tr><td align=\"center\" bgcolor=\"#3498DB\" colspan=\"3\"><font size=\"5\"><b>Calculated Outage Objectives &amp; Probabilities</b></font></td></tr>\n";
 print "<tr><td bgcolor=\"#7EBDE5\"><b><i>Without Spaced Vertical Antenna Diversity (Vigants/Free-Space)</i></b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>Without Rain Loss</b></td>\n";
 print "<td bgcolor=\"#7EBDE5\"><b>With Rain Loss (Crane)</b></td></tr>\n";
@@ -11283,11 +11288,11 @@ print "<table border=\"2\" cellpadding=\"8\"><tr><td colspan=\"10\" bgcolor=\"#7
 print "<br><b>General Coverage Topographical Map<br>$h_country_tx ($h_city_tx, $h_state_tx)</b><br><a href=\"tmp/$mon-$mday/$RAN/TopoMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/TopoMap.png\" height=\"480\" width=\"640\"></a>\n";
 
 if ($do_div eq "no") {
-  print "<br><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap.png\" height=\"480\" width=\"640\"></a>\n";
+  print "<br><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap.png\" height=\"480\" width=\"640\"></a>\n";
 }
 elsif ($do_div eq "yes") {
-  print "<br><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap.png\" height=\"480\" width=\"640\"></a>\n";
-  print "<br><br><b>Approximate Line-of Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_div_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_div_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap-div.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap-div.png\" height=\"480\" width=\"640\"></a>\n";
+  print "<br><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap.png\" height=\"480\" width=\"640\"></a>\n";
+  print "<br><br><b>Approximate Line-of-Sight Radio Coverage with a $tx_ant_ht_ft ft Receive Antenna Height<br><font color=\"#00FF00\">$tx_name</font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#00FFFF\">$rx_div_name </font>&nbsp;&nbsp;&nbsp;&nbsp;<font color=\"#FFFF00\">$tx_name+$rx_div_name</font></b><br><a href=\"tmp/$mon-$mday/$RAN/LOSMap-div.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LOSMap-div.png\" height=\"480\" width=\"640\"></a>\n";
 }
 
 print "<br><br><b>Approximate Omnidirectional ITWOM Path Loss Coverage at $tx_name</b><br><a href=\"tmp/$mon-$mday/$RAN/LossMap1.png\" target=\"_blank\"><img src=\"tmp/$mon-$mday/$RAN/LossMap1.png\" height=\"480\" width=\"640\"></a>\n";
@@ -11323,7 +11328,7 @@ if (-f "DirMap_viewer.html") {
 # 
 #my $refl_arg = ($refl_point ne "") ? "--refl-point $refl_point " : "";
 
-run_command(
+system(
   "/usr/local/bin/splat_kml_to_3d.py",
   "--tx-name", $tx_name, "--rx-name", $rx_name,
   "--tx-ground", $tx_elv_ft, "--rx-ground", $rx_elv_ft,
@@ -11885,7 +11890,7 @@ KML
 
 print "<br><br><b>Links to USGS topoView :&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT1/$LON1_geo\" target=\"_blank\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://ngmdb.usgs.gov/topoview/viewer/#11/$LAT2/$LON2_geo\" target=\"_blank\">$rx_name</a></b>\n";
 
-print "<br><br><b>Links to CapTopo :&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT1,$LON1_geo&z=15&b=mbt\" target=\"_blank\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT2,$LON2_geo&z=15&b=mbt\" target=\"_blank\">$rx_name</a></b>\n";
+print "<br><br><b>Links to CalTopo :&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT1,$LON1_geo&z=15&b=mbt\" target=\"_blank\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://caltopo.com/map.html#ll=$LAT2,$LON2_geo&z=15&b=mbt\" target=\"_blank\">$rx_name</a></b>\n";
 
 print "<br><br><b>Links to OpenStreetMap :&nbsp;&nbsp;<a href=\"https://www.openstreetmap.org/?mlat=$LAT1&mlon=$LON1_geo#map=16/$LAT1/$LON1_geo\" target=\"_blank\">$tx_name</a>&nbsp;&nbsp;-&nbsp;&nbsp;<a href=\"https://www.openstreetmap.org/?mlat=$LAT2&mlon=$LON2_geo#map=16/$LAT2/$LON2_geo\" target=\"_blank\">$rx_name</a></b>\n";
 
