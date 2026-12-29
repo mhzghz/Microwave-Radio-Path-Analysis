@@ -5,6 +5,7 @@ Traverses EPT octree & streams .laz tiles along a microwave path.
 """
 
 import argparse
+import cmath
 import concurrent.futures
 import csv
 import gzip
@@ -306,7 +307,7 @@ def read_laz_corridor_points(tile_url, lon1, lat1, m_per_deg_lon, m_per_deg_lat,
     return d_along[mask], zs[mask], cls[mask]
 
 
-def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, force_refl_mi=None, step_m=10.0):
+def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, force_refl_mi=None, step_m=10.0, pol="H"):
     if len(rows_out) < 4 or dist_mi <= 0:
         return None, None
 
@@ -321,6 +322,13 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
         "Ground":   0.70,
         "Building": 0.65,
         "Bridge":   0.55,
+    }
+    # Dielectric constants (relative permittivity eps_r, conductivity sigma [S/m])
+    diel_map = {
+        "Water":    (80.0, 0.010),
+        "Ground":   (15.0, 0.005),
+        "Building": (6.0,  0.005),
+        "Bridge":   (10.0, 0.010),
     }
 
     # Precompute flat-roof span (meters) for Building / Bridge bins
@@ -440,13 +448,49 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
         r1_ft = 72.05 * math.sqrt((d1 * d2) / (frq_ghz * dist_mi))
         n_fres = ((ci / r1_ft) ** 2) if (r1_ft > 0 and ci > 0) else 0.0
         rho0 = rho_map.get(feat, 0.25)
-        phi = n_fres * math.pi + math.pi
-        amp = math.sqrt(((1.0 + rho0 * math.cos(phi)) ** 2) + ((rho0 * math.sin(phi)) ** 2))
+
+        # Grazing angle and complex Fresnel surface reflection phase/magnitude
+        slope1 = max(0.0, h1_t) / (5280.0 * d1)
+        slope2 = max(0.0, h2_t) / (5280.0 * d2)
+        psi_rad = math.atan(0.5 * (slope1 + slope2))
+        psi_deg = math.degrees(psi_rad)
+
+        eps_r, sigma = diel_map.get(feat, (10.0, 0.005))
+        eps_c = complex(eps_r, -17.975 * sigma / max(0.01, frq_ghz))
+        sin_p, cos_p = math.sin(psi_rad), math.cos(psi_rad)
+        root = cmath.sqrt(eps_c - (cos_p * cos_p))
+        if pol == "V":
+            gamma = (eps_c * sin_p - root) / (eps_c * sin_p + root)
+        else:
+            gamma = (sin_p - root) / (sin_p + root)
+
+        surf_phase_deg = abs(math.degrees(cmath.phase(gamma)))
+        rho_eff = rho0 * abs(gamma)
+        wavelengths = n_fres * 0.5
+        delay_ns = wavelengths / frq_ghz
+        path_phase_deg = n_fres * 180.0
+        total_phase_deg = (path_phase_deg + surf_phase_deg) % 360.0
+
+        signed_deg = ((total_phase_deg + 180.0) % 360.0) - 180.0
+        if abs(signed_deg) <= 60.0:
+            phase_state = "In-Phase / Constructive"
+        elif abs(signed_deg) >= 120.0:
+            phase_state = "Out-of-Phase / Destructive"
+        else:
+            phase_state = "Intermediate"
+
+        phi = math.radians(total_phase_deg)
+        amp = math.sqrt(((1.0 + rho_eff * math.cos(phi)) ** 2) + ((rho_eff * math.sin(phi)) ** 2))
         fade_db = 20.0 * math.log10(amp) if amp > 0 else -99.9
 
         cand = {
             "d1": d1, "d2": d2, "zi": zi, "k_spec": k_spec, "n_fres": n_fres,
-            "rho0": rho0, "fade_db": fade_db, "feat": feat, "surf_desc": surf_desc, "hag_ft": hag_ft,
+            "rho0": rho0, "rho_eff": rho_eff, "fade_db": fade_db,
+            "feat": feat, "surf_desc": surf_desc, "hag_ft": hag_ft,
+            "pol": pol, "psi_deg": psi_deg,
+            "wavelengths": wavelengths, "delay_ns": delay_ns,
+            "path_phase_deg": path_phase_deg, "surf_phase_deg": surf_phase_deg,
+            "total_phase_deg": total_phase_deg, "phase_state": phase_state,
             "g_leg1_clr": g_leg1_min > 0, "g_leg1_min": g_leg1_min,
             "g_leg2_clr": g_leg2_min > 0, "g_leg2_min": g_leg2_min,
             "d_leg1_clr": d_leg1_min > 0, "d_leg1_min": d_leg1_min,
@@ -469,7 +513,7 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
 
         if worst_fade is None or fade_db < worst_fade["fade_db"]:
             worst_fade = cand
-        if strongest_rho is None or rho0 > strongest_rho["rho0"]:
+        if strongest_rho is None or rho_eff > strongest_rho["rho_eff"]:
             strongest_rho = cand
 
     if force_refl_mi is not None:
@@ -477,6 +521,7 @@ def find_specular_reflection(rows_out, dist_mi, frq_ghz, h1_ft, h2_ft, k_eval, f
 
     best = worst_fade if (worst_fade and worst_fade["fade_db"] < -0.5) else strongest_rho
     return best, fallback
+
 
 def fmt_los_leg(label, is_clr, min_ft):
     if min_ft >= 999998.0:
@@ -486,37 +531,102 @@ def fmt_los_leg(label, is_clr, min_ft):
     return f"{label}: BLOCKED ({min_ft:.1f} ft)"
 
 
+def resolve_mono_bold_font():
+    fc_match = shutil.which("fc-match")
+    if fc_match:
+        try:
+            out = subprocess.check_output(
+                [fc_match, "-f", "%{file}", "DejaVu Sans Mono:bold"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+            ).strip()
+            if out and os.path.isfile(out) and "bold" in os.path.basename(out).lower():
+                return out
+        except Exception:
+            pass
+    return "DejaVu-Sans-Mono-Bold"
+
+
+def esc_im_label(s, escape_leading_space=False):
+    s = s.replace("\\", "\\\\").replace("%", "%%")
+    if s.startswith("@"):
+        s = " " + s
+    if escape_leading_space and s.startswith(" "):
+        s = "\\" + s
+    return s
+
 def append_footer_block(png_path, summary_lines):
     convert_bin = shutil.which("convert") or "/usr/bin/convert"
     if not summary_lines or not os.path.isfile(png_path) or not os.path.isfile(convert_bin):
         return
 
     footer_png = os.path.join(tempfile.gettempdir(), f"_lidar_footer_{os.getpid()}.png")
-    label_text = "\n".join(summary_lines).replace("\\", "\\\\").replace("%", "%%")
-    if label_text.startswith("@"):
-        label_text = " " + label_text
+    bold_font = resolve_mono_bold_font()
+    reg_font = "DejaVu-Sans-Mono"
+
+    cmd = [
+        convert_bin,
+        "-background", "#F4F6F8",
+        "-fill", "#111111",
+        "-pointsize", "20",
+    ]
+
+    plain_buf = []
+
+    def flush_plain():
+        if not plain_buf:
+            return
+        block = "\n".join(plain_buf)
+        cmd.extend(["(", "-font", reg_font, "-gravity", "West", f"label:{esc_im_label(block, escape_leading_space=True)}", ")"])
+        plain_buf.clear()
+
+    for line in summary_lines:
+        left, sep, right = line.partition(" : ")
+        if sep and not line.lstrip().startswith("-"):
+            flush_plain()
+            cmd.extend([
+                "(",
+                "(", "-font", bold_font, f"label:{esc_im_label(left + ' ', escape_leading_space=True)}", ")",
+                "(", "-font", reg_font, f"label:{esc_im_label(': ' + right)}", ")",
+                "-gravity", "South", "+append",
+                "-gravity", "North", "-splice", "0x6",
+                ")",
+            ])
+        else:
+            plain_buf.append(line)
+    flush_plain()
+
+    cmd.extend([
+        "-gravity", "West", "-append",
+        "-bordercolor", "#F4F6F8", "-border", "28x16",
+        "-gravity", "West", "-background", "#F4F6F8", "-extent", "2000x",
+        "-gravity", "North", "-background", "#666666", "-splice", "0x3",
+        footer_png,
+    ])
 
     try:
-        rc1 = subprocess.run([
-            convert_bin,
-            "-background", "#F4F6F8",
-            "-fill", "#111111",
-            "-font", "DejaVu-Sans-Mono",
-            "-pointsize", "20",
-            "-gravity", "West",
-            f"label:{label_text}",
-            "-bordercolor", "#F4F6F8", "-border", "28x14",
-            "-gravity", "West", "-background", "#F4F6F8", "-extent", "2000x",
-            "-gravity", "North", "-background", "#666666", "-splice", "0x3",
-            footer_png,
-        ], check=False).returncode
+        rc1 = subprocess.run(cmd, check=False).returncode
+        if rc1 != 0 or not os.path.isfile(footer_png):
+            label_text = esc_im_label("\n".join(summary_lines))
+            rc1 = subprocess.run([
+                convert_bin,
+                "-background", "#F4F6F8",
+                "-fill", "#111111",
+                "-font", reg_font,
+                "-pointsize", "20",
+                "-gravity", "West",
+                f"label:{label_text}",
+                "-bordercolor", "#F4F6F8", "-border", "28x16",
+                "-gravity", "West", "-background", "#F4F6F8", "-extent", "2000x",
+                "-gravity", "North", "-background", "#666666", "-splice", "0x3",
+                footer_png,
+            ], check=False).returncode
 
         if rc1 == 0 and os.path.isfile(footer_png):
             subprocess.run([convert_bin, png_path, footer_png, "-append", png_path], check=False)
     finally:
         if os.path.isfile(footer_png):
             os.remove(footer_png)
-
 
 def calc_azimuths_deg(lat1, lon1, lat2, lon2):
     if abs(lat1 - lat2) < 1e-9 and abs(lon1 - lon2) < 1e-9:
@@ -649,8 +759,49 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
             with open(refl_pt_gp, "w", encoding="utf-8") as rpf:
                 rpf.write(f"{rd1:.6f}\t{zi_k:.3f}\n")
 
+    y_span = max(100.0, y_max - y_min)
+    arrow_len = max(15.0, 0.10 * y_span)
+
+    mid_tree_rows = [
+        r for r in rows
+        if r.get("feature") in ("Trees", "Trees/Unclass")
+        and (dist_mi * 0.18) <= float(r["dist_mi"]) <= (dist_mi * 0.82)
+    ]
+    tree_rows = mid_tree_rows or [r for r in rows if r.get("feature") in ("Trees", "Trees/Unclass")]
+    tallest_tree = max(tree_rows, key=lambda r: float(r["hag_ft"])) if tree_rows else None
+    tx_t = float(tallest_tree["dist_mi"]) if tallest_tree else None
+    ty_t = (float(tallest_tree["dsm_ft"]) + bulge_at(tx_t)) if tallest_tree else None
+
+    bldg_peak_row = max(rows, key=lambda r: float(r["bldg_ft"]) - float(r["ground_ft"]))
+    bldg_peak_hag = max(0.0, float(bldg_peak_row["bldg_ft"]) - float(bldg_peak_row["ground_ft"]))
+    veg_peak_row  = max(rows, key=lambda r: float(r["veg_ft"]) - float(r["ground_ft"]))
+    veg_peak_hag  = max(0.0, float(veg_peak_row["veg_ft"]) - float(veg_peak_row["ground_ft"]))
+
+    bldg_annot, veg_annot = None, None
+    if bldg_peak_hag > 0.0:
+        bx = float(bldg_peak_row["dist_mi"])
+        by = float(bldg_peak_row["bldg_ft"]) + bulge_at(bx)
+        bldg_annot = [bx, by, by + arrow_len, bldg_peak_hag]
+
+    if veg_peak_hag > 0.0:
+        vx = float(veg_peak_row["dist_mi"])
+        vy = float(veg_peak_row["veg_ft"]) + bulge_at(vx)
+        vy_tip = vy + (0.05 * y_span if (tx_t is not None and abs(vx - tx_t) < dist_mi * 0.015) else 0.0)
+        veg_annot = [vx, vy_tip, vy_tip + arrow_len, veg_peak_hag]
+
+    if bldg_annot and veg_annot:
+        if abs(bldg_annot[0] - veg_annot[0]) < dist_mi * 0.18 and abs(bldg_annot[2] - veg_annot[2]) < 0.14 * y_span:
+            if veg_annot[2] >= bldg_annot[2]:
+                veg_annot[2] = bldg_annot[2] + 0.14 * y_span
+            else:
+                bldg_annot[2] = veg_annot[2] + 0.14 * y_span
+
     y_low  = y_min - 15.0
     y_high = y_max + 28.0
+    for annot in (bldg_annot, veg_annot):
+        if annot is not None:
+            y_high = max(y_high, annot[2] + 0.12 * y_span)
+
     k_lbl  = "Infinity" if (args.k <= 0 or math.isinf(args.k)) else f"{args.k:.2f}"
 
     az_tx_calc, az_rx_calc = calc_azimuths_deg(args.lat1, args.lon1, args.lat2, args.lon2)
@@ -711,17 +862,27 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
                 gp.write(f"set arrow from {rd1:.6f},{y_low + 2.0:.2f} to {rd1:.6f},{zi_k:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#FF6600'\n")
                 gp.write(f"set label '{rlbl}' center front at {rd1:.6f},{y_low + 2.0:.2f} tc rgb 'black' offset 0,1.2\n")
 
+        def lbl_align(x_pos):
+            if x_pos < dist_mi * 0.15:
+                return "left"
+            if x_pos > dist_mi * 0.85:
+                return "right"
+            return "center"
+
+        if bldg_annot:
+            bx, by, by_lbl, b_hag = bldg_annot
+            ba = lbl_align(bx)
+            gp.write(f"set arrow from {bx:.6f},{by_lbl:.2f} to {bx:.6f},{by:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#36454F'\n")
+            gp.write(f'set label "Tallest Building (Class 6)\\n{b_hag:.1f} ft AGL ({bx:.2f} mi)" {ba} front boxed bs 1 at {bx:.6f},{by_lbl:.2f} offset 0,0.8 font "Helvetica,13" tc rgb "#111111"\n')
+
+        if veg_annot:
+            vx, vy_tip, vy_lbl, v_hag = veg_annot
+            va = lbl_align(vx)
+            gp.write(f"set arrow from {vx:.6f},{vy_lbl:.2f} to {vx:.6f},{vy_tip:.2f} front head size screen 0.008,30.0,20.0 filled lw 2 lc rgb '#2E8B57'\n")
+            gp.write(f'set label "Tallest Trees (Class 3-5)\\n{v_hag:.1f} ft AGL ({vx:.2f} mi)" {va} front boxed bs 1 at {vx:.6f},{vy_lbl:.2f} offset 0,0.8 font "Helvetica,13" tc rgb "#111111"\n')
+
         # Turkey perched on the highest tree (AGL) in the middle portion of the plot
-        mid_tree_rows = [
-            r for r in rows
-            if r.get("feature") in ("Trees", "Trees/Unclass")
-            and (dist_mi * 0.18) <= float(r["dist_mi"]) <= (dist_mi * 0.82)
-        ]
-        tree_rows = mid_tree_rows or [r for r in rows if r.get("feature") in ("Trees", "Trees/Unclass")]
-        if tree_rows:
-            tallest_tree = max(tree_rows, key=lambda r: float(r["hag_ft"]))
-            tx_t = float(tallest_tree["dist_mi"])
-            ty_t = float(tallest_tree["dsm_ft"]) + bulge_at(tx_t)
+        if tallest_tree is not None:
             gp.write(f"set label '\\U+1F983' at {tx_t:.6f},{ty_t:.2f} center front offset 0,0.6 font ',30'\n")
 
         # Eagle flying in an open area with maximum sky clearance
@@ -804,6 +965,7 @@ def make_gnuplot_preview(tsv_path, png_path, args, dist_mi, summary_lines=None, 
 
     print(f"Saved preview plot: {png_path}")
 
+
 def main():
     ap = argparse.ArgumentParser(description="Extract USGS 3DEP LiDAR buildings/trees along a microwave path (laspy).")
     ap.add_argument("--lat1", type=float, required=True)
@@ -822,6 +984,7 @@ def main():
     ap.add_argument("--h1", type=float, default=None)
     ap.add_argument("--h2", type=float, default=None)
     ap.add_argument("--freq", type=float, default=None)
+    ap.add_argument("--pol", choices=["H", "V"], default="H", help="Antenna polarization for reflection phase/coefficient: H or V (default: H)")
     ap.add_argument("--k", type=parse_k_factor, default=1.333, help="Effective Earth radius K-factor: float (1.333), fraction (4/3, 2/3), or Infinity/0 (default: 1.333)")
     ap.add_argument("--refl-mi", type=float, default=None, help="Optional reflection distance from TX (miles) to evaluate/plot")
     ap.add_argument("--az-tx", type=float, default=None, help="True North TX->RX azimuth (deg)")
@@ -994,20 +1157,21 @@ def main():
 
     print(f"\nWrote {len(rows_out)} profile bins to: {args.out}")
 
-    bldg_line = f"Tallest Building (Class 6) : {tallest_bldg[0]:.1f} ft AGL at {tallest_bldg[1]:.2f} mi"
+    LBL_W = 29
+    bldg_line = f"{'Tallest Building (Class 6)':<{LBL_W}} : {tallest_bldg[0]:.1f} ft AGL at {tallest_bldg[1]:.2f} mi"
     print(bldg_line)
     summary_lines.append(bldg_line)
 
     if tallest_veg[0] > 0:
-        veg_line = f"Tallest Trees (Class 3-5)  : {tallest_veg[0]:.1f} ft AGL at {tallest_veg[1]:.2f} mi"
+        veg_line = f"{'Tallest Trees (Class 3-5)':<{LBL_W}} : {tallest_veg[0]:.1f} ft AGL at {tallest_veg[1]:.2f} mi"
         print(veg_line)
         summary_lines.append(veg_line)
 
-    clut_line = f"Max Clutter HAG (All DSM)  : {tallest_any[0]:.1f} ft AGL ({tallest_any[2]}) at {tallest_any[1]:.2f} mi"
+    clut_line = f"{'Max Clutter HAG (All DSM)':<{LBL_W}} : {tallest_any[0]:.1f} ft AGL ({tallest_any[2]}) at {tallest_any[1]:.2f} mi"
     print(clut_line)
     summary_lines.append(clut_line)
 
-    refl_best = None
+    refl_best, refl_fb = None, None
     if args.freq and args.h1 is not None and args.h2 is not None:
         tx_ov_ft = rows_out[0][1] + args.h1
         rx_ov_ft = rows_out[-1][1] + args.h2
@@ -1029,33 +1193,42 @@ def main():
             status = "PASS (>= 60%)" if pct >= 60.0 else "OBSTRUCTED (< 60%)"
             k_str = "Infinity" if (args.k <= 0 or math.isinf(args.k)) else f"{args.k:.2f}"
             fres_line = (
-                f"Worst LiDAR Fresnel        : {pct:.1f}% at {d1_m:.2f} mi "
+                f"{'Worst LiDAR Fresnel':<{LBL_W}} : {pct:.1f}% at {d1_m:.2f} mi "
                 f"({status}) -> {feat} {hag_ft:.1f} ft AGL (DSM {dsm_ft:.1f} ft / Gnd {g_ft:.1f} ft) K={k_str}"
             )
             print(fres_line)
             summary_lines.append(fres_line)
 
         refl_best, refl_fb = find_specular_reflection(
-            rows_out, dist_mi, args.freq, args.h1, args.h2, args.k, force_refl_mi=args.refl_mi, step_m=args.step
+            rows_out, dist_mi, args.freq, args.h1, args.h2, args.k,
+            force_refl_mi=args.refl_mi, step_m=args.step, pol=args.pol
         )
         r_info = refl_best or refl_fb
         if refl_best is not None:
             r_line = (
-                f"Specular Reflection        : {refl_best['d1']:.2f} mi ({refl_best['surf_desc']}) | "
+                f"{'Specular Reflection':<{LBL_W}} : {refl_best['d1']:.2f} mi ({refl_best['surf_desc']}) | "
                 f"K_spec={refl_best['k_spec']:.2f} | N={refl_best['n_fres']:.1f} | Fade={refl_best['fade_db']:+.2f} dB"
             )
         elif refl_fb is not None:
-            r_line = f"Specular Reflection        : Blocked Candidate at {refl_fb['d1']:.2f} mi ({refl_fb['surf_desc']}, K_spec={refl_fb['k_spec']:.2f})"
+            r_line = f"{'Specular Reflection':<{LBL_W}} : Blocked Candidate at {refl_fb['d1']:.2f} mi ({refl_fb['surf_desc']}, K_spec={refl_fb['k_spec']:.2f})"
         else:
-            r_line = "Specular Reflection        : None (no specular reflection point in K=[0.67..1.33])"
+            r_line = f"{'Specular Reflection':<{LBL_W}} : None (no specular reflection point in K=[0.67..1.33])"
         print(r_line)
         summary_lines.append(r_line)
 
         if r_info is not None:
-            g_los_line = "Reflected Path (Ground)    : " + fmt_los_leg("TX->Refl", r_info["g_leg1_clr"], r_info["g_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["g_leg2_clr"], r_info["g_leg2_min"])
-            d_los_line = "Reflected Path (LiDAR DSM) : " + fmt_los_leg("TX->Refl", r_info["d_leg1_clr"], r_info["d_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["d_leg2_clr"], r_info["d_leg2_min"])
+            phase_line = (
+                f"{'Reflection Point Phase Change':<{LBL_W}} : "
+                f"Total {r_info['total_phase_deg']:.1f}° ({r_info['phase_state']}) | "
+                f"Path {r_info['path_phase_deg']:.1f}° ({r_info['wavelengths']:.2f} wl, {r_info['delay_ns']:.2f} ns) + "
+                f"Surf {r_info['surf_phase_deg']:.1f}° ({r_info['pol']}-pol, psi={r_info['psi_deg']:.2f}°)"
+            )
+            g_los_line = f"{'Reflected Path (Ground)':<{LBL_W}} : " + fmt_los_leg("TX->Refl", r_info["g_leg1_clr"], r_info["g_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["g_leg2_clr"], r_info["g_leg2_min"])
+            d_los_line = f"{'Reflected Path (LiDAR DSM)':<{LBL_W}} : " + fmt_los_leg("TX->Refl", r_info["d_leg1_clr"], r_info["d_leg1_min"]) + " | " + fmt_los_leg("Refl->RX", r_info["d_leg2_clr"], r_info["d_leg2_min"])
+            print(phase_line)
             print(g_los_line)
             print(d_los_line)
+            summary_lines.append(phase_line)
             summary_lines.append(g_los_line)
             summary_lines.append(d_los_line)
 
