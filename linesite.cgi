@@ -166,7 +166,7 @@ if (defined(my $view_id = scalar $q->param('view'))) {
 #
 print "Content-Type: text/html; charset=utf-8\n\n";
 
-my @site_names = ("Transmitter One", "Transmitter Two", "Transmitter Three", "Transmitter Four");
+my @site_names = ("Site One", "Site Two", "Site Three", "Site Four");
 my @active_sites;
 
 for my $i (1 .. 4) {
@@ -736,6 +736,7 @@ eval {
   #shot-preview { max-width: 100%; border: 1px solid #444; background: #fff; margin-top: 8px; }
   .lr-btn { background: #2c5aa0; color: #fff; border: none; padding: 7px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; text-decoration: none; display: inline-block; font-family: Helvetica, Arial, sans-serif; font-size: 13px; }
   .lr-btn:hover { background: #1e4278; }
+  .tx-site-label { background: rgba(255,255,255,0.90); border: 1px solid #cc0000; border-radius: 4px; color: #990000; font-family: Helvetica, Arial, sans-serif; font-size: 12px; font-weight: bold; padding: 3px 6px; white-space: nowrap; box-shadow: 1px 1px 3px rgba(0,0,0,0.4); }
 </style>
 </head>
 <body bgcolor="#D3D3D3" text="#000000" link="blue">
@@ -856,9 +857,34 @@ MAP_HTML2
   map.fitBounds(bounds);
   map.on('baselayerchange', function(e) { activeBase = e.layer; });
   L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
-  sites.forEach(function(s) {
-    L.circleMarker([s.lat, s.lon], { radius: 6, color: '#ffffff', weight: 2, fillColor: '#ff2222', fillOpacity: 1 }).addTo(map).bindPopup(s.name);
+
+  sites.forEach(function(s, index) {
+
+    // TX site marker
+    var marker = L.circleMarker([s.lat, s.lon], {
+        radius: 6,
+        color: '#ffffff',
+        weight: 2,
+        fillColor: '#ff2222',
+        fillOpacity: 1
+    }).addTo(map);
+
+    // Permanent TX site label
+    marker.bindTooltip(s.name, {
+        permanent: true,
+        direction: 'right',
+        offset: [10, 0],
+        className: 'tx-site-label'
+    });
+
+    // Retain clickable popup
+    marker.bindPopup(
+        '<b>' + s.name + '</b><br>' +
+        s.lat.toFixed(6) + ', ' + s.lon.toFixed(6)
+    );
+
   });
+
   var rfOverlay = null;
   var opacitySlider = document.getElementById('lr-opacity');
   var opacityVal = document.getElementById('lr-opacity-val');
@@ -952,12 +978,42 @@ MAP_HTML2
           ctx.restore();
         }
       }
-      sites.forEach(function(s) {
-        var pt = map.latLngToContainerPoint([s.lat, s.lon]);
-        ctx.beginPath(); ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
-        ctx.fillStyle = '#ff2222'; ctx.fill();
-        ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
-      });
+
+    sites.forEach(function(s) {
+
+    var pt = map.latLngToContainerPoint([s.lat, s.lon]);
+
+    // TX marker
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+    ctx.fillStyle = '#ff2222';
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#ffffff';
+    ctx.stroke();
+
+    // TX label
+    var label = s.name;
+
+    ctx.font = 'bold 12px Helvetica, Arial, sans-serif';
+
+    var tw = ctx.measureText(label).width;
+
+    var lx = pt.x + 11;
+    var ly = pt.y - 7;
+
+    ctx.fillStyle = 'rgba(255,255,255,0.90)';
+    ctx.fillRect(lx - 3, ly - 12, tw + 6, 18);
+
+    ctx.strokeStyle = '#cc0000';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - 3, ly - 12, tw + 6, 18);
+
+    ctx.fillStyle = '#990000';
+    ctx.fillText(label, lx, ly + 1);
+
+   });
+
       ctx.restore();
       if (barH > 0) {
         var perRow = Math.ceil(levels.length / ckRows);

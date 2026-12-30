@@ -55,7 +55,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Transmitter Site One</b></font></td>
+<td colspan="10" bgcolor="#00FF00" align="center"><font size="4"><b>Transmitter Site One</b></font></td>
 </tr>
 </table>
 </center>
@@ -96,7 +96,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Transmitter Site Two</b></font></td>
+<td colspan="10" bgcolor="#00FFFF" align="center"><font size="4"><b>Transmitter Site Two</b></font></td>
 </tr>
 </table>
 </center>
@@ -137,7 +137,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Transmitter Site Three</b></font></td>
+<td colspan="10" bgcolor="#9370DB " align="center"><font size="4"><b>Transmitter Site Three</b></font></td>
 </tr>
 </table>
 </center>
@@ -178,7 +178,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Transmitter Site Four</b></font></td>
+<td colspan="10" bgcolor="#FF8247" align="center"><font size="4"><b>Transmitter Site Four</b></font></td>
 </tr>
 </table>
 </center>
@@ -219,7 +219,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Receiver &amp; Environmental Information</b></font></td>
+<td colspan="10" bgcolor="#7EBDE5" align="center"><font size="4"><b>Receiver &amp; Environmental Information</b></font></td>
 </tr>
 </table>
 </center>
