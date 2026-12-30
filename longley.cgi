@@ -199,6 +199,8 @@ my $sit     = scalar $q->param('sit')     // '';
 my $time    = scalar $q->param('time')    // '';
 my $nunits  = scalar $q->param('nunits');
 
+my $k_in    = scalar $q->param('k') // '4/3';
+
 my $gc     = scalar $q->param('gc');
 my $gc_val = scalar $q->param('gc_val') // 'feet';
 
@@ -432,6 +434,23 @@ eval {
     $frq_mhz = sprintf "%.4f", $frq;
     $frq_ghz = sprintf "%.4f", $frq / 1000;
   }
+
+
+  my %K_MAP = (
+    "5/12"     => 0.417,
+    "1/2"      => 0.500,
+    "2/3"      => 0.667,
+    "1.0"      => 1.000,
+    "7/6"      => 1.167,
+    "4/3"      => 1.333,
+    "5/3"      => 1.667,
+    "7/4"      => 1.750,
+    "2.0"      => 2.000,
+    "4.0"      => 4.000,
+    "Infinity" => 100.0,
+  );
+  my $k_str = exists $K_MAP{$k_in} ? $k_in : '4/3';
+  my $k     = sprintf "%.3f", $K_MAP{$k_str};
 
   ## Get ground clutter
   #
@@ -689,18 +708,20 @@ eval {
     if (!-f $check) {
       push @warnings, "<p><font color=\"red\"><b>HD Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
     }
-    write_status("Generating HD path-loss plot (1/3)...");
+    write_status("Generating HD Path Loss Plot (1/3)...");
     run_quiet(
       $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-sc", "-dbm", "-kml", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss1", "-d", $splatdirhd, @extra_geo_args
     );
-    write_status("Generating HD line-of-sight plot (2/3)...");
+    write_status("Generating HD Line-of-Sight Plot (2/3)...");
     run_quiet(
       $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-sc", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss2", "-d", $splatdirhd, @extra_geo_args
     );
     $qual = "SRTMv3 1 Arc-Second Resolution (HD)";
@@ -713,18 +734,20 @@ eval {
         push @warnings, "<p><font color=\"red\"><b>Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
       }
     }
-    write_status("Generating path-loss plot (1/3)...");
+    write_status("Generating Path Loss Plot (1/3)...");
     run_quiet(
       $splat, "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-sc", "-dbm", "-kml", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss1", "-d", $splatdir, @extra_geo_args
     );
-    write_status("Generating line-of-sight plot (2/3)...");
+    write_status("Generating Line-of-Sight Plot (2/3)...");
     run_quiet(
       $splat, "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-sc", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss2", "-d", $splatdir, @extra_geo_args
     );
     $qual = "SRTMv3 3 Arc-Second Resolution (Standard)";
@@ -732,12 +755,13 @@ eval {
 
   ## Generate RF-only overlay (-ngs) and map bounds for interactive Leaflet view
   #
-  write_status("Generating RF contour overlay (3/3)...");
+  write_status("Generating RF Contour Overlay (3/3)...");
   if ($country eq "United States" && $quality eq "High / Slow") {
     run_quiet(
       $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss1-ngs", "-d", $splatdirhd
     );
   }
@@ -746,6 +770,7 @@ eval {
       $splat, "-t", "tx.qth",
       "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
       "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
+	  "-m", $k,
       "-o", "LRLoss1-ngs", "-d", $splatdir
     );
   }
@@ -863,6 +888,7 @@ eval {
   . "<b>  Atmospheric Radio Refractive Index :</b> <font color=\"blue\">%s</font> N-units (parts per million)\n"
   . "<b>  Confidence / Situation Variability :</b> <font color=\"blue\">%s</font>\n"
   . "<b>      Reliability / Time Variability :</b> <font color=\"blue\">%s</font>\n"
+  . "<b>                            K-Factor :</b> <font color=\"blue\">%s</font>\n"
   . "<b>                      Ground Clutter :</b> <font color=\"blue\">%s</font> feet  (<font color=\"blue\">%s</font> meters)\n"
   . "<b>Transmitter Effective Radiated Power :</b> <font color=\"blue\">%s</font> dBm  (<font color=\"blue\">%s</font> milliwatts)\n"
   . "<b>                                     :</b> <font color=\"blue\">%s</font> dBW  (<font color=\"blue\">%s</font> Watts)\n"
@@ -883,6 +909,7 @@ eval {
       $nunits,
       $sit,
       $time,
+	  $k_str,
       $gc_ft, $gc_m,
       $erp_dbm, $erp_mw,
       $erp_dbw, $erp_w,
@@ -929,7 +956,7 @@ HTML_HEAD
   ## Make PDF output
   #
   $ENV{HTMLDOC_NOCGI} = 1;
-  write_status("Generating PDF report...");
+  write_status("Generating PDF Report...");
   run_quiet(
     $htmldoc, "--links", "--header", "...", "--linkcolor", "blue",
     "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1",

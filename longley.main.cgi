@@ -302,6 +302,23 @@ print <<EOF;
 </tr>
 
 <tr>
+<td align="right"><b>Select the Effective Earth Radius, K-Factor&nbsp;&nbsp;</b></td>
+<td align="left"><select name="k">
+<option>5/12</option>
+<option>1/2</option>
+<option>2/3</option>
+<option>1.0</option>
+<option>7/6</option>
+<option selected>4/3</option>
+<option>5/3</option>
+<option>7/4</option>
+<option>2.0</option>
+<option>4.0</option>
+<option>Infinity</option>
+</select></td>
+</tr>
+
+<tr>
 <td align="right"><b>Effective Radiated Power&nbsp;&nbsp;</b></td>
 <td><input type="number" name="erp" min="1" max="99999" value="100" step="0.1">
 <select name="erp_val">
