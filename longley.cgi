@@ -1,0 +1,1233 @@
+#!/usr/bin/perl
+
+## --> Longley-Rice Path Loss Analysis, longley.cgi
+## --> Green Bay Professional Packet Radio, www.gbppr.net
+
+## This file Copyright 2004-2026 <contact@gbppr.net> under the GPL.
+## NO WARRANTY.  Please send bug reports / patches.
+
+# Setup
+#
+use strict;
+use warnings;
+
+$ENV{PATH} = "/bin:/usr/bin:/usr/local/bin";
+select STDOUT;
+$| = 1;
+
+use CGI;
+use File::Copy qw(move);
+use File::Path qw(mkpath);
+use File::Temp qw(tempdir);
+use Geo::Coder::OSM; # for lat/lon to state decoding / Install: sudo cpan Geo::Coder::OSM
+use Math::Complex;
+use Math::Trig;
+use POSIX ();
+
+my $splat      = "/usr/local/bin/splat";
+my $splatdir   = "/usr/splat/sdf";
+my $splatdirhd = "/usr/splat/sdf-hd";
+my $htmldoc    = "/usr/bin/htmldoc";
+
+# Limit POST payload size and disable file uploads to prevent DoS
+$CGI::POST_MAX        = 1024 * 100;
+$CGI::DISABLE_UPLOADS = 1;
+
+sub html_escape {
+  my ($str) = @_;
+  return '' unless defined $str;
+  $str =~ s/&/&amp;/g;
+  $str =~ s/</&lt;/g;
+  $str =~ s/>/&gt;/g;
+  $str =~ s/"/&quot;/g;
+  $str =~ s/'/&#39;/g;
+  return $str;
+}
+
+sub json_str {
+  my ($s) = @_;
+  $s //= '';
+  $s =~ s/\\/\\\\/g;
+  $s =~ s/"/\\"/g;
+  $s =~ s/\r/\\r/g;
+  $s =~ s/\n/\\n/g;
+  $s =~ s/\t/\\t/g;
+  $s =~ s/([\x00-\x1f])/sprintf("\\u%04x", ord($1))/ge;
+  return '"' . $s . '"';
+}
+
+sub parse_float {
+  my ($val, $default) = @_;
+  return $default unless defined $val;
+  $val =~ s/^\s+|\s+$//g;
+  return ($val =~ /\A(\d+(?:\.\d+)?)\z/) ? ($1 + 0) : $default;
+}
+
+sub run_quiet {
+  my (@cmd) = @_;
+  my $pid = fork();
+  return -1 unless defined $pid;
+  if ($pid == 0) {
+    open(STDIN,  "<", "/dev/null");
+    open(STDOUT, ">", "/dev/null");
+    open(STDERR, ">", "/dev/null");
+    exec { $cmd[0] } @cmd;
+    exit 127;
+  }
+  waitpid($pid, 0);
+  return $?;
+}
+
+sub find_bin {
+  for my $name (@_) {
+    for my $dir ('/usr/bin', '/usr/local/bin', '/bin') {
+      my $p = "$dir/$name";
+      return $p if -x $p;
+    }
+  }
+  return undef;
+}
+
+sub write_status {
+  my ($msg) = @_;
+  if (open(my $fh, ">", "status.txt.tmp")) {
+    print {$fh} $msg;
+    close($fh);
+    rename("status.txt.tmp", "status.txt");
+  }
+}
+
+my $q = CGI->new();
+if (my $err = $q->cgi_error()) {
+  print "Content-Type: text/html; charset=utf-8\n\n";
+  print "<b>Request error: " . html_escape($err) . "</b>\n";
+  exit 1;
+}
+
+## Handle status polling (?poll=MM-DD/XXXXXXXXXX)
+#
+if (defined(my $poll_id = scalar $q->param('poll'))) {
+  print "Content-Type: application/json; charset=utf-8\n";
+  print "Cache-Control: no-store, no-cache, must-revalidate\n\n";
+  if ($poll_id !~ /\A(\d{2}-\d{2}\/[A-Za-z0-9_]{10})\z/) {
+    print '{"done":true,"error":"Invalid job ID."}';
+    exit 0;
+  }
+  my $job_dir = "tmp/$1";
+  if (!-d $job_dir) {
+    print '{"done":true,"error":"Job directory not found."}';
+    exit 0;
+  }
+  if (-f "$job_dir/error.txt" && open(my $efh, "<", "$job_dir/error.txt")) {
+    local $/ = undef;
+    my $emsg = <$efh>;
+    close($efh);
+    print '{"done":true,"error":' . json_str($emsg) . '}';
+    exit 0;
+  }
+  if (-f "$job_dir/page.html") {
+    print '{"done":true}';
+    exit 0;
+  }
+  my $status = "Working...";
+  if (-f "$job_dir/status.txt" && open(my $sfh, "<", "$job_dir/status.txt")) {
+    local $/ = undef;
+    $status = <$sfh>;
+    close($sfh);
+  }
+  print '{"done":false,"status":' . json_str($status) . '}';
+  exit 0;
+}
+
+## Handle finished results view (?view=MM-DD/XXXXXXXXXX)
+#
+if (defined(my $view_id = scalar $q->param('view'))) {
+  print "Content-Type: text/html; charset=utf-8\n\n";
+  if ($view_id !~ /\A(\d{2}-\d{2}\/[A-Za-z0-9_]{10})\z/) {
+    print "<b>Invalid job ID.</b>\n";
+    exit 1;
+  }
+  my $page_file = "tmp/$1/page.html";
+  my $pfh;
+  if (!-f $page_file || !open($pfh, "<", $page_file)) {
+    print "<b>Analysis results not ready or expired.</b>\n";
+    exit 1;
+  }
+  local $/ = undef;
+  print <$pfh>;
+  close($pfh);
+  exit 0;
+}
+
+# Print MIME for main form submission
+#
+print "Content-Type: text/html; charset=utf-8\n\n";
+
+my $LAT1_D   = scalar $q->param('LAT1_D');
+my $LAT1_M   = scalar $q->param('LAT1_M');
+my $LAT1_S   = scalar $q->param('LAT1_S');
+my $LAT1_val = scalar $q->param('LAT1_val') // 'North';
+
+my $LON1_D   = scalar $q->param('LON1_D');
+my $LON1_M   = scalar $q->param('LON1_M');
+my $LON1_S   = scalar $q->param('LON1_S');
+my $LON1_val = scalar $q->param('LON1_val') // 'West';
+
+my $tx_ant_ht_val = scalar $q->param('tx_ant_ht_val') // 'feet';
+my $tx_ant_ht     = scalar $q->param('tx_ant_ht');
+
+my $frq     = scalar $q->param('frq');
+my $frq_val = scalar $q->param('frq_val') // 'MHz';
+
+my $polar = scalar $q->param('polar') // 'Horizontal';
+
+my $coverage     = scalar $q->param('coverage');
+my $coverage_val = scalar $q->param('coverage_val') // 'miles';
+
+my $erp     = scalar $q->param('erp');
+my $erp_val = scalar $q->param('erp_val') // 'watts';
+
+my $geo = scalar $q->param('geo') // '';
+
+my $rx_ant_ht_val = scalar $q->param('rx_ant_ht_val') // 'feet';
+my $rx_ant_ht     = scalar $q->param('rx_ant_ht');
+
+my $diecon  = scalar $q->param('diecon')  // '';
+my $earcon  = scalar $q->param('earcon');
+my $climate = scalar $q->param('climate') // '';
+my $sit     = scalar $q->param('sit')     // '';
+my $time    = scalar $q->param('time')    // '';
+my $nunits  = scalar $q->param('nunits');
+
+my $gc     = scalar $q->param('gc');
+my $gc_val = scalar $q->param('gc_val') // 'feet';
+
+my $quality = scalar $q->param('quality') // 'Low / Fast';
+
+## Validate coordinates and frequency
+#
+$LAT1_D   = parse_float($LAT1_D, -1);
+$LAT1_M   = parse_float($LAT1_M, -1);
+$LAT1_S   = parse_float($LAT1_S, -1);
+$LAT1_val = ($LAT1_val eq 'South') ? 'South' : 'North';
+
+$LON1_D   = parse_float($LON1_D, -1);
+$LON1_M   = parse_float($LON1_M, -1);
+$LON1_S   = parse_float($LON1_S, -1);
+$LON1_val = ($LON1_val eq 'East') ? 'East' : 'West';
+
+if ($LAT1_D > 90 || $LAT1_D < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LAT1_D) . " &gt; 90 or &lt; 0</b>\n";
+  exit 1;
+}
+if ($LAT1_M >= 60 || $LAT1_M < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LAT1_M) . " &gt;= 60 or &lt; 0</b>\n";
+  exit 1;
+}
+if ($LAT1_S >= 60 || $LAT1_S < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LAT1_S) . " &gt;= 60 or &lt; 0</b>\n";
+  exit 1;
+}
+if ($LON1_D > 180 || $LON1_D < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LON1_D) . " &gt; 180 or &lt; 0</b>\n";
+  exit 1;
+}
+if ($LON1_M >= 60 || $LON1_M < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LON1_M) . " &gt;= 60 or &lt; 0</b>\n";
+  exit 1;
+}
+if ($LON1_S >= 60 || $LON1_S < 0) {
+  print "<b>BAD COORDINATES! - " . html_escape($LON1_S) . " &gt;= 60 or &lt; 0</b>\n";
+  exit 1;
+}
+my $lat_dec = $LAT1_D + ($LAT1_M / 60) + ($LAT1_S / 3600);
+my $lon_dec = $LON1_D + ($LON1_M / 60) + ($LON1_S / 3600);
+if ($lat_dec > 90) {
+  print "<b>BAD COORDINATES! - Latitude exceeds 90 degrees</b>\n";
+  exit 1;
+}
+if ($lon_dec > 180) {
+  print "<b>BAD COORDINATES! - Longitude exceeds 180 degrees</b>\n";
+  exit 1;
+}
+
+## Frequency
+#
+$frq = parse_float($frq, 0);
+if ($frq <= 0) {
+  print "<b>ENTER A VALID FREQUENCY!!!</b>\n";
+  exit 1;
+}
+
+## Secure directory for working files
+#
+my ($sec, $min, $hour, $mday, $mon, $year) = gmtime;
+$mon  = sprintf "%02d", $mon + 1;
+$mday = sprintf "%02d", $mday;
+$year = 1900 + $year;
+
+my $day_dir = "tmp/$mon-$mday";
+if (!-d $day_dir) {
+  mkpath($day_dir) or die "Cannot create $day_dir: $!";
+}
+my $work_dir = tempdir("XXXXXXXXXX", DIR => $day_dir);
+chmod 0755, $work_dir;
+chdir $work_dir or die "Cannot chdir to $work_dir: $!";
+
+(my $job_id = $work_dir) =~ s{\Atmp/}{};
+write_status("Starting Longley-Rice analysis...");
+
+## Double-fork background worker so parent returns the spinner page immediately
+#
+my $pid1 = fork();
+die "Cannot fork worker: $!" unless defined $pid1;
+if ($pid1 > 0) {
+  waitpid($pid1, 0);
+  my $esc_job = html_escape($job_id);
+  my $esc_mode = html_escape($quality);
+  print <<"SPINNER_HTML";
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<title>Longley-Rice Path Loss Analysis - Processing</title>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<style>
+  body { background: #D3D3D3; color: #000; font-family: Helvetica, Arial, sans-serif; text-align: center; }
+  .lr-card { margin: 48px auto; padding: 28px; max-width: 520px; background: #CCCCBB; border: 1px solid #666; border-radius: 8px; }
+  .lr-spinner { margin: 0 auto; width: 48px; height: 48px; border: 5px solid #e0e0e0; border-top: 5px solid #2c5aa0; border-radius: 50%; animation: lr-spin 0.9s linear infinite; }
+  \@keyframes lr-spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<h1>Longley-Rice Path Loss Analysis</h1>
+<div class="lr-card" id="lr-card" data-job="$esc_job">
+  <div class="lr-spinner" id="lr-spin"></div>
+  <div style="font-size:17px; font-weight:bold; margin-top:16px;">Analyzing Terrain &amp; Generating Plots...</div>
+  <div id="lr-status" style="font-size:14px; margin-top:10px; color:#222;">Starting Longley-Rice analysis...</div>
+  <div id="lr-elapsed" style="font-size:12px; margin-top:8px; color:#555;">Elapsed: 0s (Mode: $esc_mode)</div>
+</div>
+<script>
+(function() {
+  var card = document.getElementById('lr-card');
+  var jobId = card.dataset.job;
+  var statusEl = document.getElementById('lr-status');
+  var elapsedEl = document.getElementById('lr-elapsed');
+  var spinEl = document.getElementById('lr-spin');
+  var start = Date.now();
+  var timer = setInterval(function() {
+    var s = Math.floor((Date.now() - start) / 1000);
+    elapsedEl.textContent = 'Elapsed: ' + s + 's';
+  }, 1000);
+  function poll() {
+    fetch('/cgi-bin/longley.cgi?poll=' + encodeURIComponent(jobId), { cache: 'no-store' })
+      .then(function(r) { return r.json(); })
+      .then(function(data) {
+        if (data.error) {
+          clearInterval(timer);
+          spinEl.style.display = 'none';
+          statusEl.style.color = '#a00';
+          statusEl.textContent = 'Error: ' + data.error;
+          return;
+        }
+        if (data.done) {
+          clearInterval(timer);
+          statusEl.textContent = 'Analysis complete! Loading results...';
+          window.location.replace('/cgi-bin/longley.cgi?view=' + encodeURIComponent(jobId));
+          return;
+        }
+        if (data.status) statusEl.textContent = data.status;
+        setTimeout(poll, 1000);
+      })
+      .catch(function() {
+        setTimeout(poll, 2000);
+      });
+  }
+  setTimeout(poll, 500);
+})();
+</script>
+</body>
+</html>
+SPINNER_HTML
+  exit 0;
+}
+
+POSIX::setsid();
+open(STDIN,  "<", "/dev/null");
+open(STDOUT, ">", "/dev/null");
+open(STDERR, ">", "/dev/null");
+
+my $pid2 = fork();
+if (!defined $pid2) {
+  POSIX::_exit(1);
+}
+if ($pid2 > 0) {
+  POSIX::_exit(0);
+}
+
+## Grandchild worker runs detached in $work_dir
+#
+eval {
+  my $LAT1 = ($LAT1_val eq 'South')
+    ? sprintf("-%.6f", $lat_dec)
+    : sprintf("%.6f", $lat_dec);
+
+  my ($LON1, $LON1_geo);
+  if ($LON1_val eq 'West') {
+    $LON1     = sprintf "%.6f", $lon_dec;
+    $LON1_geo = sprintf "-%.6f", $lon_dec;
+  }
+  else {
+    $LON1     = sprintf "-%.6f", $lon_dec;
+    $LON1_geo = sprintf "+%.6f", $lon_dec;
+  }
+
+  $LAT1_D = sprintf "%02.0f", $LAT1_D;
+  $LAT1_M = sprintf "%02.0f", $LAT1_M;
+  $LAT1_S = sprintf "%04.1f", $LAT1_S;
+
+  $LON1_D = sprintf "%03.0f", $LON1_D;
+  $LON1_M = sprintf "%02.0f", $LON1_M;
+  $LON1_S = sprintf "%04.1f", $LON1_S;
+
+  $rx_ant_ht = parse_float($rx_ant_ht, 0);
+  $tx_ant_ht = parse_float($tx_ant_ht, 0);
+
+  if ($rx_ant_ht <= 0) {
+    $rx_ant_ht     = 3;
+    $rx_ant_ht_val = "feet";
+  }
+  if ($tx_ant_ht <= 0) {
+    $tx_ant_ht     = 50;
+    $tx_ant_ht_val = "feet";
+  }
+
+  my ($rx_ant_ht_m, $rx_ant_ht_ft);
+  if ($rx_ant_ht_val eq "feet") {
+    $rx_ant_ht_m  = sprintf "%.1f", $rx_ant_ht * 0.3048;
+    $rx_ant_ht_ft = sprintf "%.1f", $rx_ant_ht;
+  }
+  else {
+    $rx_ant_ht_val = "meters";
+    $rx_ant_ht_m   = sprintf "%.1f", $rx_ant_ht;
+    $rx_ant_ht_ft  = sprintf "%.1f", $rx_ant_ht / 0.3048;
+  }
+
+  my ($tx_ant_ht_m, $tx_ant_ht_ft);
+  if ($tx_ant_ht_val eq "feet") {
+    $tx_ant_ht_m  = sprintf "%.1f", $tx_ant_ht * 0.3048;
+    $tx_ant_ht_ft = sprintf "%.1f", $tx_ant_ht;
+  }
+  else {
+    $tx_ant_ht_val = "meters";
+    $tx_ant_ht_m   = sprintf "%.1f", $tx_ant_ht;
+    $tx_ant_ht_ft  = sprintf "%.1f", $tx_ant_ht / 0.3048;
+  }
+
+  my ($frq_mhz, $frq_ghz);
+  if ($frq_val eq "GHz") {
+    $frq_mhz = sprintf "%.4f", $frq * 1000;
+    $frq_ghz = sprintf "%.4f", $frq;
+  }
+  else {
+    $frq_mhz = sprintf "%.4f", $frq;
+    $frq_ghz = sprintf "%.4f", $frq / 1000;
+  }
+
+  ## Get ground clutter
+  #
+  $gc = parse_float($gc, 0);
+  my ($gc_ft, $gc_m);
+  if ($gc_val eq "feet") {
+    $gc_ft = sprintf "%.1f", $gc;
+    $gc_m  = sprintf "%.1f", $gc * 0.3048;
+  }
+  else {
+    $gc_m  = sprintf "%.1f", $gc;
+    $gc_ft = sprintf "%.1f", $gc / 0.3048;
+  }
+  if ($gc_ft > 300 || $gc_ft < 0) {
+    $gc_ft = sprintf "%.1f", 50.0;
+    $gc_m  = sprintf "%.1f", 50.0 * 0.3048;
+  }
+
+  ## Get Earth Dielectric Constant
+  #
+  $diecon =~ tr/0-9A-Za-z,: //csd;
+  my %DIECON_MAP = (
+    "81 : Salt Water"                                => [ 81.0, "Salt Water" ],
+    "80 : Fresh Water"                               => [ 80.0, "Fresh Water" ],
+    "30 : Wet Ground"                                => [ 30.0, "Wet Ground" ],
+    "25 : Good Ground"                               => [ 25.0, "Good Ground" ],
+    "20 : Pastoral, Low Hills, Rich Soil"            => [ 20.0, "Pastoral, Low Hills, Rich Soil" ],
+    "15 : Average Ground, Farmland, Forest"          => [ 15.0, "Average Ground, Farmland, Forest" ],
+    "13 : Pastoral, Medium Hills, Forestation"       => [ 13.0, "Pastoral, Medium Hills, Forestation" ],
+    "12 : Marshy Land, Flat Country, Densely Wooded" => [ 12.0, "Marshy Land, Flat Country, Densely Wooded" ],
+    "11 : Rocky Soil, Steep Hills, Mountainous"      => [ 11.0, "Rocky Soil, Steep Hills, Mountainous" ],
+    "10 : Sandy, Dry, Flat, Coastal"                 => [ 10.0, "Sandy, Dry, Flat, Coastal" ],
+    "5 : Industrial Areas, Residential Areas"        => [  5.0, "Industrial Areas, Cities" ],
+    "4 : Poor Ground"                                => [  4.0, "Poor Ground" ],
+    "3 : Heavy Industrial Areas, Very Dry Ground"    => [  3.0, "Heavy Industrial Areas" ],
+  );
+  my $diecon_entry = $DIECON_MAP{$diecon} // $DIECON_MAP{"15 : Average Ground, Farmland, Forest"};
+  $diecon          = sprintf "%.1f", $diecon_entry->[0];
+  my $diecon_desc  = $diecon_entry->[1];
+
+  ## Get Earth conductivity
+  #
+  $earcon = parse_float($earcon, 5);
+  if ($earcon <= 0 || $earcon > 30) {
+    $earcon = 5;
+  }
+  $earcon = sprintf "%.3f", $earcon / 1000;
+
+  ## Climate
+  #
+  my %CLIMATE_MAP = (
+    "Equatorial"                   => 1,
+    "Continental Subtropical"      => 2,
+    "Maritime Subtropical"         => 3,
+    "Desert"                       => 4,
+    "Continental Temperate"        => 5,
+    "Maritime Temperate, Overland" => 6,
+    "Maritime Temperate, Oversea"  => 7,
+  );
+  if (!exists $CLIMATE_MAP{$climate}) {
+    $climate = "Continental Temperate";
+  }
+  my $cli = $CLIMATE_MAP{$climate};
+
+  $nunits = parse_float($nunits, 301);
+  if ($nunits <= 0) {
+    $nunits = 301;
+  }
+  $nunits = sprintf "%.f", $nunits;
+
+  ## Antenna Polarization
+  #
+  my $ant;
+  if ($polar eq "Vertical") {
+    $ant = 1;
+  }
+  else {
+    $polar = "Horizontal";
+    $ant   = 0;
+  }
+
+  ## Coverage Area
+  #
+  $coverage = parse_float($coverage, 20);
+  if ($coverage <= 0 || $coverage > 300) {
+    $coverage     = 20;
+    $coverage_val = "miles";
+  }
+  my ($cov_mi, $cov_km);
+  if ($coverage_val eq "miles") {
+    $cov_mi = sprintf "%.2f", $coverage;
+    $cov_km = sprintf "%.2f", $coverage * 1.609344;
+  }
+  else {
+    $cov_mi = sprintf "%.2f", $coverage / 1.609344;
+    $cov_km = sprintf "%.2f", $coverage;
+  }
+
+  ## ERP
+  #
+  $erp = parse_float($erp, 0);
+  my $erp_w;
+  if ($erp_val eq "watts") {
+    $erp_w = $erp;
+  }
+  elsif ($erp_val eq "kilowatts") {
+    $erp_w = $erp * 1000;
+  }
+  elsif ($erp_val eq "dBm") {
+    $erp_w = 10 ** (($erp - 30) / 10);
+  }
+  else {
+    $erp_w = $erp;
+  }
+  if (!defined $erp_w || $erp_w <= 0) {
+    $erp_w = 1.0;
+  }
+
+  my $erp_dbm = sprintf "%.3f", 10 * log10($erp_w / 0.001);
+  my $erp_dbw = sprintf "%.3f", 10 * log10($erp_w);
+  my $erp_dbk = sprintf "%.3f", (10 * log10($erp_w)) - 30;
+  my $erp_mw  = sprintf "%.3f", $erp_w * 1000;
+  $erp_w      = sprintf "%.3f", $erp_w;
+  my $erp_kw  = sprintf "%.3f", $erp_w / 1000;
+
+  ## Situations
+  #
+  my %PERCENT_MAP = (
+    "3%"  => 0.03,
+    "10%" => 0.10,
+    "20%" => 0.20,
+    "30%" => 0.30,
+    "40%" => 0.40,
+    "50%" => 0.50,
+    "60%" => 0.60,
+    "70%" => 0.70,
+    "80%" => 0.80,
+    "90%" => 0.90,
+    "97%" => 0.97,
+  );
+  if (!exists $PERCENT_MAP{$sit}) {
+    $sit = "50%";
+  }
+  if (!exists $PERCENT_MAP{$time}) {
+    $time = "50%";
+  }
+  my $si = $PERCENT_MAP{$sit};
+  my $ti = $PERCENT_MAP{$time};
+
+  write_status("Looking up transmitter location...");
+  my ($state, $country, $city) = ('', 'N/A', 'N/A');
+  eval {
+    my $geocoder = Geo::Coder::OSM->new();
+    if ($geocoder && $geocoder->can('ua') && $geocoder->ua) {
+      $geocoder->ua->timeout(5);
+    }
+    my $result = $geocoder->reverse_geocode(lat => $LAT1, lon => $LON1_geo);
+    if ($result && ref($result->{address}) eq 'HASH') {
+      $state   = $result->{address}{state}   // '';
+      $country = $result->{address}{country} // 'N/A';
+      $city    = $result->{address}{city}
+              // $result->{address}{town}
+              // $result->{address}{village}
+              // 'N/A';
+    }
+  };
+  if (!$state) {
+    $geo =~ tr/A-Za-z //csd;
+    $state = $geo || 'N/A';
+  }
+
+  my %STATE_CODES = (
+    "Alabama"              => "AL",
+    "Alaska"               => "AK",
+    "Arizona"              => "AZ",
+    "Arkansas"             => "AR",
+    "California"           => "CA",
+    "Colorado"             => "CO",
+    "Connecticut"          => "CT",
+    "Delaware"             => "DE",
+    "District of Columbia" => "DC",
+    "Florida"              => "FL",
+    "Georgia"              => "GA",
+    "Hawaii"               => "HI",
+    "Idaho"                => "ID",
+    "Illinois"             => "IL",
+    "Indiana"              => "IN",
+    "Iowa"                 => "IA",
+    "Kansas"               => "KS",
+    "Kentucky"             => "KY",
+    "Louisiana"            => "LA",
+    "Maine"                => "ME",
+    "Maryland"             => "MD",
+    "Massachusetts"        => "MA",
+    "Michigan"             => "MI",
+    "Minnesota"            => "MN",
+    "Mississippi"          => "MS",
+    "Missouri"             => "MO",
+    "Montana"              => "MT",
+    "Nebraska"             => "NE",
+    "Nevada"               => "NV",
+    "New Hampshire"        => "NH",
+    "New Jersey"           => "NJ",
+    "New Mexico"           => "NM",
+    "New York"             => "NY",
+    "North Carolina"       => "NC",
+    "North Dakota"         => "ND",
+    "Ohio"                 => "OH",
+    "Oklahoma"             => "OK",
+    "Oregon"               => "OR",
+    "Pennsylvania"         => "PA",
+    "Rhode Island"         => "RI",
+    "South Carolina"       => "SC",
+    "South Dakota"         => "SD",
+    "Tennessee"            => "TN",
+    "Texas"                => "TX",
+    "Utah"                 => "UT",
+    "Vermont"              => "VT",
+    "Virginia"             => "VA",
+    "Washington"           => "WA",
+    "West Virginia"        => "WV",
+    "Wisconsin"            => "WI",
+    "Wyoming"              => "WY",
+  );
+  my $state_name = $STATE_CODES{$state} // "NONE";
+
+  my ($cities, $counties) = ("", "");
+  if ($country eq "United States" && $state_name ne "NONE") {
+    $cities   = "$state_name.dat";
+    $counties = "$state_name.co.dat";
+  }
+  my @extra_geo_args;
+  if ($cities ne "" && -f "$splatdir/$cities") {
+    push @extra_geo_args, "-s", "$splatdir/$cities";
+  }
+  if ($counties ne "" && -f "$splatdir/$counties") {
+    push @extra_geo_args, "-b", "$splatdir/$counties";
+  }
+
+  open(my $tx_fh, ">", "tx.qth") or die "Can't open tx.qth: $!\n";
+  print {$tx_fh} "Transmitter\n$LAT1\n$LON1\n$tx_ant_ht_ft\n";
+  close($tx_fh) or die "Can't close tx.qth: $!\n";
+
+  open(my $lr_fh, ">", "tx.lrp") or die "Can't open tx.lrp: $!\n";
+  print {$lr_fh} "$diecon\n$earcon\n$nunits\n$frq_mhz\n$cli\n$ant\n$si\n$ti\n$erp_w\n";
+  close($lr_fh) or die "Can't close tx.lrp: $!\n";
+
+  ## Run SPLAT!
+  #
+  my @warnings;
+  my $qual;
+  if ($country eq "United States" && $quality eq "High / Slow") {
+    my $check = sprintf "%s/%.f_%.f_%.f_%.f-hd.sdf",
+      $splatdirhd, $LAT1_D, ($LAT1_D + 1), $LON1_D, ($LON1_D + 1);
+    if (!-f $check) {
+      push @warnings, "<p><font color=\"red\"><b>HD Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
+    }
+    write_status("Generating HD path-loss plot (1/3)...");
+    run_quiet(
+      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-sc", "-dbm", "-kml", "-png", "-imperial",
+      "-o", "LRLoss1", "-d", $splatdirhd, @extra_geo_args
+    );
+    write_status("Generating HD line-of-sight plot (2/3)...");
+    run_quiet(
+      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-sc", "-png", "-imperial",
+      "-o", "LRLoss2", "-d", $splatdirhd, @extra_geo_args
+    );
+    $qual = "SRTMv3 1 Arc-Second Resolution (HD)";
+  }
+  else {
+    if ($country eq "United States") {
+      my $check = sprintf "%s/%.f_%.f_%.f_%.f.sdf",
+        $splatdir, $LAT1_D, ($LAT1_D + 1), $LON1_D, ($LON1_D + 1);
+      if (!-f $check) {
+        push @warnings, "<p><font color=\"red\"><b>Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
+      }
+    }
+    write_status("Generating path-loss plot (1/3)...");
+    run_quiet(
+      $splat, "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-sc", "-dbm", "-kml", "-png", "-imperial",
+      "-o", "LRLoss1", "-d", $splatdir, @extra_geo_args
+    );
+    write_status("Generating line-of-sight plot (2/3)...");
+    run_quiet(
+      $splat, "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-sc", "-png", "-imperial",
+      "-o", "LRLoss2", "-d", $splatdir, @extra_geo_args
+    );
+    $qual = "SRTMv3 3 Arc-Second Resolution (Standard)";
+  }
+
+  ## Generate RF-only overlay (-ngs) and map bounds for interactive Leaflet view
+  #
+  write_status("Generating RF contour overlay (3/3)...");
+  if ($country eq "United States" && $quality eq "High / Slow") {
+    run_quiet(
+      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
+      "-o", "LRLoss1-ngs", "-d", $splatdirhd
+    );
+  }
+  else {
+    run_quiet(
+      $splat, "-t", "tx.qth",
+      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
+      "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
+      "-o", "LRLoss1-ngs", "-d", $splatdir
+    );
+  }
+
+  my ($kml_north, $kml_south, $kml_east, $kml_west);
+  my $kml_src = (-f "LRLoss1-ngs.kml") ? "LRLoss1-ngs.kml" : "LRLoss1.kml";
+  if (-f $kml_src && open(my $kml_fh, "<", $kml_src)) {
+    local $/ = undef;
+    my $kml = <$kml_fh>;
+    close($kml_fh);
+    ($kml_north) = $kml =~ m{<north>\s*([-+]?\d+(?:\.\d+)?)\s*</north>}i;
+    ($kml_south) = $kml =~ m{<south>\s*([-+]?\d+(?:\.\d+)?)\s*</south>}i;
+    ($kml_east)  = $kml =~ m{<east>\s*([-+]?\d+(?:\.\d+)?)\s*</east>}i;
+    ($kml_west)  = $kml =~ m{<west>\s*([-+]?\d+(?:\.\d+)?)\s*</west>}i;
+  }
+
+  my $overlay_file        = "LRLoss1-ngs.png";
+  my $overlay_transparent = 0;
+  if (-f $overlay_file && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) {
+    write_status("Preparing map overlay image...");
+    my $gdal_translate = find_bin('gdal_translate');
+    my $gdalwarp       = find_bin('gdalwarp');
+    my $magick         = find_bin('convert', 'magick');
+    my $src_png        = $overlay_file;
+
+    if ($gdal_translate && $gdalwarp) {
+      my $rc1 = run_quiet(
+        $gdal_translate, "-of", "GTiff",
+        "-a_srs", "EPSG:4326",
+        "-a_ullr", $kml_west, $kml_north, $kml_east, $kml_south,
+        $overlay_file, "overlay_4326.tif"
+      );
+      if ($rc1 == 0 && -f "overlay_4326.tif") {
+        my $rc2 = run_quiet(
+          $gdalwarp, "-t_srs", "EPSG:3857", "-r", "near",
+          "-te_srs", "EPSG:4326",
+          "-te", $kml_west, $kml_south, $kml_east, $kml_north,
+          "-overwrite", "overlay_4326.tif", "overlay_3857.tif"
+        );
+        if ($rc2 == 0 && -f "overlay_3857.tif") {
+          my $rc3 = run_quiet($gdal_translate, "-of", "PNG", "overlay_3857.tif", "LRLoss1-3857.png");
+          if ($rc3 == 0 && -f "LRLoss1-3857.png") {
+            $src_png = "LRLoss1-3857.png";
+          }
+        }
+      }
+    }
+
+    if ($magick) {
+      my $rc4 = run_quiet($magick, $src_png, "-fuzz", "2%", "-transparent", "white", "LRLoss1-map.png");
+      if ($rc4 == 0 && -f "LRLoss1-map.png") {
+        $overlay_file        = "LRLoss1-map.png";
+        $overlay_transparent = 1;
+      }
+      else {
+        $overlay_file = $src_png;
+      }
+    }
+    else {
+      $overlay_file = $src_png;
+    }
+  }
+
+  ## Parse tx.dcf color key so it can be rendered horizontally
+  #
+  my @dcf_levels;
+  if (-f "tx.dcf" && open(my $dcf_fh, "<", "tx.dcf")) {
+    while (<$dcf_fh>) {
+      next if /^\s*(?:;|$)/;
+      if (/^\s*([-+]?\d+(?:\.\d+)?)\s*:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/) {
+        my ($val, $r, $g, $b) = ($1, $2 + 0, $3 + 0, $4 + 0);
+        $r = 255 if $r > 255;
+        $g = 255 if $g > 255;
+        $b = 255 if $b > 255;
+        my $hex  = sprintf("#%02x%02x%02x", $r, $g, $b);
+        my $luma = 0.299 * $r + 0.587 * $g + 0.114 * $b;
+        my $fg   = ($luma < 70) ? "#ffffff" : "#000000";
+        push @dcf_levels, { label => "${val}dBm", hex => $hex, fg => $fg };
+      }
+    }
+    close($dcf_fh);
+  }
+  my $ck_table_html = '';
+  if (@dcf_levels) {
+    $ck_table_html = "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"margin:8px auto; border-collapse:collapse; font-family:Helvetica,Arial,sans-serif; font-size:11px;\"><tr>\n";
+    my $half = (@dcf_levels > 16) ? int((@dcf_levels + 1) / 2) : scalar(@dcf_levels);
+    for my $i (0 .. $#dcf_levels) {
+      $ck_table_html .= "</tr><tr>\n" if ($i > 0 && $i == $half && @dcf_levels > 16);
+      my $lvl = $dcf_levels[$i];
+      $ck_table_html .= "  <td bgcolor=\"$lvl->{hex}\" align=\"center\"><font color=\"$lvl->{fg}\" size=\"1\"><b>" . html_escape($lvl->{label}) . "</b></font></td>\n";
+    }
+    $ck_table_html .= "</tr></table>\n";
+  }
+  my $dcf_data_str = join(',', map { "$_->{label}|$_->{hex}|$_->{fg}" } @dcf_levels);
+
+  my $site_report = '';
+  my $report_file = "Transmitter-site_report.txt";
+  if (-f $report_file && open(my $rep_fh, "<", $report_file)) {
+    local $/ = undef;
+    $site_report = <$rep_fh>;
+    close($rep_fh);
+  }
+
+  my $summary_pre = sprintf(
+    "<b>                            Latitude :</b> <font color=\"blue\">%s</font>&deg; (<font color=\"blue\">%s</font>&deg; <font color=\"blue\">%s</font>' <font color=\"blue\">%s</font>\") %s\n"
+  . "<b>                           Longitude :</b> <font color=\"blue\">%s</font>&deg; (<font color=\"blue\">%s</font>&deg; <font color=\"blue\">%s</font>' <font color=\"blue\">%s</font>\") %s\n"
+  . "<b>                      Antenna Height :</b> <font color=\"blue\">%s</font> feet  (<font color=\"blue\">%s</font> meters) AGL Center-of-Radiation\n"
+  . "<b>       Highest Transmitted Frequency :</b> <font color=\"blue\">%s</font> MHz  (<font color=\"blue\">%s</font> GHz)\n"
+  . "<b>                Antenna Polarization :</b> <font color=\"blue\">%s</font>\n"
+  . "<b>                     Coverage Radius :</b> <font color=\"blue\">%s</font> miles  (<font color=\"blue\">%s</font> kilometers)\n"
+  . "<b>             Receiver Antenna Height :</b> <font color=\"blue\">%s</font> feet  (<font color=\"blue\">%s</font> meters) AGL Center-of-Radiation\n"
+  . "<b>          Ground Dielectric Constant :</b> <font color=\"blue\">%s</font>&nbsp;&nbsp;(%s)\n"
+  . "<b>                 Ground Conductivity :</b> <font color=\"blue\">%s</font> Siemens per meter\n"
+  . "<b>                        Climate Type :</b> <font color=\"blue\">%s</font>\n"
+  . "<b>  Atmospheric Radio Refractive Index :</b> <font color=\"blue\">%s</font> N-units (parts per million)\n"
+  . "<b>  Confidence / Situation Variability :</b> <font color=\"blue\">%s</font>\n"
+  . "<b>      Reliability / Time Variability :</b> <font color=\"blue\">%s</font>\n"
+  . "<b>                      Ground Clutter :</b> <font color=\"blue\">%s</font> feet  (<font color=\"blue\">%s</font> meters)\n"
+  . "<b>Transmitter Effective Radiated Power :</b> <font color=\"blue\">%s</font> dBm  (<font color=\"blue\">%s</font> milliwatts)\n"
+  . "<b>                                     :</b> <font color=\"blue\">%s</font> dBW  (<font color=\"blue\">%s</font> Watts)\n"
+  . "<b>                                     :</b> <font color=\"blue\">%s</font> dBk  (<font color=\"blue\">%s</font> kilowatts)\n"
+  . "<b>Detected Region for Terrain Plotting :</b> <font color=\"blue\">%s (%s, %s)</font>\n"
+  . "                        <b>Terrain Mode :</b> <font color=\"blue\">%s</font>\n\n%s",
+    (map { html_escape($_) } (
+      $LAT1, $LAT1_D, $LAT1_M, $LAT1_S, $LAT1_val,
+      $LON1, $LON1_D, $LON1_M, $LON1_S, $LON1_val,
+      $tx_ant_ht_ft, $tx_ant_ht_m,
+      $frq_mhz, $frq_ghz,
+      $polar,
+      $cov_mi, $cov_km,
+      $rx_ant_ht_ft, $rx_ant_ht_m,
+      $diecon, $diecon_desc,
+      $earcon,
+      $climate,
+      $nunits,
+      $sit,
+      $time,
+      $gc_ft, $gc_m,
+      $erp_dbm, $erp_mw,
+      $erp_dbw, $erp_w,
+      $erp_dbk, $erp_kw,
+      $country, $city, $state,
+      $qual,
+    )),
+    $site_report
+  );
+
+  ## Make a HTML file for PDF conversion
+  #
+  open(my $html_fh, ">", "index.html") or die "Can't open index.html: $!\n";
+  print {$html_fh} <<'HTML_HEAD';
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<title>Longley-Rice Path Loss Analysis Results</title>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+</head>
+<body bgcolor="#D3D3D3" text="#000000" link="blue">
+<font face="Helvetica">
+<center><h1>Longley-Rice Path Loss Analysis Results</h1></center>
+</font>
+<center>
+<table border="0" cellpadding="6">
+<tr>
+<td>
+<pre>
+HTML_HEAD
+  print {$html_fh} $summary_pre;
+  print {$html_fh} "</pre></td></tr></table>\n";
+  if ($ck_table_html) {
+    print {$html_fh} "<br><center>$ck_table_html</center>\n";
+    print {$html_fh} "<center><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
+  }
+  else {
+    print {$html_fh} "<br><center><img src=\"LRLoss1-ck.png\" height=\"480\"><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
+  }
+  print {$html_fh} "<br><center><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+  print {$html_fh} "</center></body></html>\n";
+  close($html_fh) or die "Can't close index.html: $!\n";
+
+  ## Make PDF output
+  #
+  $ENV{HTMLDOC_NOCGI} = 1;
+  write_status("Generating PDF report...");
+  run_quiet(
+    $htmldoc, "--links", "--header", "...", "--linkcolor", "blue",
+    "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1",
+    "--quiet", "--webpage", "-f", "LRLoss.pdf", "index.html"
+  );
+  if (-f "LRLoss1.kml") {
+    move("LRLoss1.kml", "LRLoss.kml");
+  }
+
+  ## Build final results web page atomically into page.html
+  #
+  my $esc_dir = html_escape($work_dir);
+  open(my $page_fh, ">", "page.html.tmp") or die "Can't open page.html.tmp: $!\n";
+  print {$page_fh} <<'WEB_HEAD';
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
+<html>
+<head>
+<title>Longley-Rice Path Loss Analysis Results</title>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  .lr-tabs { margin: 16px auto 0 auto; max-width: 960px; text-align: center; }
+  .lr-tab-btn { background: #b8b8b8; border: 1px solid #666; border-bottom: none; padding: 8px 16px; cursor: pointer; font-family: Helvetica, Arial, sans-serif; font-weight: bold; font-size: 14px; margin: 0 2px; border-radius: 6px 6px 0 0; }
+  .lr-tab-btn.active { background: #CCCCBB; border-color: #333; }
+  .lr-tab-panel { display: none; max-width: 960px; margin: 0 auto; background: #CCCCBB; border: 1px solid #666; padding: 12px; text-align: center; }
+  .lr-tab-panel.active { display: block; }
+  .lr-controls { margin-bottom: 10px; font-family: Helvetica, Arial, sans-serif; font-size: 13px; display: flex; flex-wrap: wrap; gap: 14px; justify-content: center; align-items: center; }
+  #lrloss-map { width: 100%; height: 600px; border: 1px solid #555; background: #e5e5e5; }
+  #shot-preview { max-width: 100%; border: 1px solid #444; background: #fff; margin-top: 8px; }
+  .lr-btn { background: #2c5aa0; color: #fff; border: none; padding: 7px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; text-decoration: none; display: inline-block; font-family: Helvetica, Arial, sans-serif; font-size: 13px; }
+  .lr-btn:hover { background: #1e4278; }
+</style>
+</head>
+<body bgcolor="#D3D3D3" text="#000000" link="blue">
+<font face="Helvetica">
+<center><h1>Longley-Rice Path Loss Analysis Results</h1></center>
+</font>
+<center>
+WEB_HEAD
+  print {$page_fh} $_ for @warnings;
+  print {$page_fh} "<table border=\"0\" cellpadding=\"6\">\n<tr>\n<td bgcolor=\"#CCCCBB\">\n<pre>\n";
+  print {$page_fh} $summary_pre;
+  print {$page_fh} "</pre></td></tr></table>\n";
+
+  my $has_map_overlay = (-f $overlay_file && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) ? 1 : 0;
+  if ($has_map_overlay) {
+    my $esc_overlay = html_escape($overlay_file);
+    my $esc_ck      = html_escape("$work_dir/LRLoss1-ck.png");
+    my $esc_meta    = html_escape("Lat: $LAT1 | Lon: $LON1_geo | Freq: $frq_mhz MHz | ERP: $erp_w W | GBPPR Radiation Laboratory");
+    my $def_base    = ($country eq "United States") ? "usgs" : "esri";
+    print {$page_fh} qq{<div class="lr-tabs" id="lrloss-app"\n};
+    print {$page_fh} qq{  data-overlay="$esc_dir/$esc_overlay"\n};
+    print {$page_fh} qq{  data-transparent="$overlay_transparent"\n};
+    print {$page_fh} qq{  data-north="} . html_escape($kml_north) . qq{"\n};
+    print {$page_fh} qq{  data-south="} . html_escape($kml_south) . qq{"\n};
+    print {$page_fh} qq{  data-east="}  . html_escape($kml_east)  . qq{"\n};
+    print {$page_fh} qq{  data-west="}  . html_escape($kml_west)  . qq{"\n};
+    print {$page_fh} qq{  data-lat="}   . html_escape($LAT1)      . qq{"\n};
+    print {$page_fh} qq{  data-lon="}   . html_escape($LON1_geo)  . qq{"\n};
+    print {$page_fh} qq{  data-ck="$esc_ck"\n};
+    print {$page_fh} qq{  data-meta="$esc_meta"\n};
+    print {$page_fh} qq{  data-dcf="}   . html_escape($dcf_data_str) . qq{"\n};
+    print {$page_fh} qq{  data-default-base="$def_base">\n};
+    print {$page_fh} <<'MAP_HTML';
+  <button type="button" class="lr-tab-btn active" data-tab="map" onclick="lrSwitchTab('map')">Interactive Topo Map</button>
+  <button type="button" class="lr-tab-btn" data-tab="static" onclick="lrSwitchTab('static')">Static SPLAT! Plots</button>
+  <button type="button" class="lr-tab-btn" data-tab="shot" onclick="lrCaptureAndShow()">Screenshot (JPEG)</button>
+</div>
+<div id="tab-map" class="lr-tab-panel active">
+  <div class="lr-controls">
+    <label>Overlay Opacity: <input type="range" id="lr-opacity" min="0" max="100" value="65"> <span id="lr-opacity-val">65%</span></label>
+    <label><input type="checkbox" id="lr-shot-ck" checked> Include Color Key in Screenshot</label>
+    <button type="button" class="lr-btn" onclick="lrCaptureAndShow()">Save JPEG Screenshot</button>
+  </div>
+  <div id="lrloss-map"></div>
+  <div style="margin-top:8px;">
+MAP_HTML
+    if ($ck_table_html) {
+      print {$page_fh} $ck_table_html;
+    }
+    else {
+      print {$page_fh} "    <img id=\"ck-legend-img\" src=\"$esc_dir/LRLoss1-ck.png\" height=\"180\" alt=\"Signal Level Color Key\">\n";
+    }
+    print {$page_fh} <<'MAP_HTML2';
+  </div>
+</div>
+<div id="tab-static" class="lr-tab-panel">
+MAP_HTML2
+  }
+
+  if ($ck_table_html) {
+    print {$page_fh} "<br><center>$ck_table_html</center>\n";
+    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a></center>\n";
+  }
+  else {
+    print {$page_fh} "<br><center><img src=\"$esc_dir/LRLoss1-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a></center>\n";
+  }
+  print {$page_fh} "<br><center><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a></center>\n";
+
+  if ($has_map_overlay) {
+    print {$page_fh} <<'SHOT_HTML';
+</div>
+<div id="tab-shot" class="lr-tab-panel">
+  <div class="lr-controls">
+    <a id="shot-download" class="lr-btn" href="#" download="LRLoss-topo-map.jpg">Download JPEG</a>
+    <button type="button" class="lr-btn" onclick="lrCaptureAndShow()">Re-capture Current Map View</button>
+  </div>
+  <div id="shot-status" style="font-family:Helvetica,Arial,sans-serif; font-size:13px; color:#333;"></div>
+  <img id="shot-preview" alt="Map Screenshot Preview">
+</div>
+<script>
+(function() {
+  var app = document.getElementById('lrloss-app');
+  if (!app || typeof L === 'undefined') return;
+  var bounds = L.latLngBounds([parseFloat(app.dataset.south), parseFloat(app.dataset.west)], [parseFloat(app.dataset.north), parseFloat(app.dataset.east)]);
+  var txLat = parseFloat(app.dataset.lat);
+  var txLon = parseFloat(app.dataset.lon);
+  var baseLayers = {
+    "USGS US Topo": L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, crossOrigin: 'anonymous', attribution: 'USGS The National Map' }),
+    "USGS Imagery + Labels": L.layerGroup([
+      L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, crossOrigin: 'anonymous', attribution: 'USGS The National Map' }),
+      L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18, crossOrigin: 'anonymous', attribution: 'Esri' }),
+      L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18, crossOrigin: 'anonymous', attribution: 'Esri' })
+    ]),
+    "Esri World Imagery": L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18, crossOrigin: 'anonymous', attribution: 'Esri, Maxar, Earthstar Geographics' }),
+    "Esri World Topo": L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18, crossOrigin: 'anonymous', attribution: 'Esri, HERE, Garmin' }),
+    "OpenStreetMap": L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, crossOrigin: 'anonymous', attribution: '&copy; OpenStreetMap contributors' })
+  };
+  var activeBase = (app.dataset.defaultBase === 'usgs') ? baseLayers["USGS US Topo"] : baseLayers["Esri World Topo"];
+  var map = L.map('lrloss-map', { layers: [activeBase] });
+  map.fitBounds(bounds);
+  map.on('baselayerchange', function(e) { activeBase = e.layer; });
+  L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
+  L.circleMarker([txLat, txLon], { radius: 6, color: '#ffffff', weight: 2, fillColor: '#ff2222', fillOpacity: 1 }).addTo(map).bindPopup('Transmitter');
+  var rfOverlay = null;
+  var opacitySlider = document.getElementById('lr-opacity');
+  var opacityVal = document.getElementById('lr-opacity-val');
+  function addOverlay(url) {
+    rfOverlay = L.imageOverlay(url, bounds, { opacity: parseInt(opacitySlider.value, 10) / 100 }).addTo(map);
+  }
+  if (app.dataset.transparent === '1') {
+    addOverlay(app.dataset.overlay);
+  } else {
+    var rawImg = new Image();
+    rawImg.onload = function() {
+      var c = document.createElement('canvas');
+      c.width = rawImg.naturalWidth; c.height = rawImg.naturalHeight;
+      var cx = c.getContext('2d');
+      cx.drawImage(rawImg, 0, 0);
+      var imgData = cx.getImageData(0, 0, c.width, c.height);
+      var d = imgData.data;
+      for (var i = 0; i < d.length; i += 4) {
+        if (d[i] >= 245 && d[i + 1] >= 245 && d[i + 2] >= 245) d[i + 3] = 0;
+      }
+      cx.putImageData(imgData, 0, 0);
+      addOverlay(c.toDataURL('image/png'));
+    };
+    rawImg.src = app.dataset.overlay;
+  }
+  opacitySlider.addEventListener('input', function() {
+    opacityVal.textContent = this.value + '%';
+    if (rfOverlay) rfOverlay.setOpacity(parseInt(this.value, 10) / 100);
+  });
+  window.lrSwitchTab = function(name) {
+    document.querySelectorAll('.lr-tab-btn').forEach(function(b) {
+      b.classList.toggle('active', b.dataset.tab === name);
+    });
+    ['map', 'static', 'shot'].forEach(function(t) {
+      var el = document.getElementById('tab-' + t);
+      if (el) el.classList.toggle('active', t === name);
+    });
+    if (name === 'map') { setTimeout(function() { map.invalidateSize(); }, 50); }
+  };
+  window.lrCaptureAndShow = function() {
+    var wasMapHidden = !document.getElementById('tab-map').classList.contains('active');
+    if (wasMapHidden) {
+      lrSwitchTab('map');
+      map.invalidateSize();
+    }
+    setTimeout(function() {
+      var mapEl = document.getElementById('lrloss-map');
+      var w = mapEl.clientWidth, h = mapEl.clientHeight;
+      var ckChk = document.getElementById('lr-shot-ck');
+      var dcfRaw = app.dataset.dcf || '';
+      var levels = dcfRaw ? dcfRaw.split(',').map(function(item) {
+        var p = item.split('|');
+        return { label: p[0], bg: p[1], fg: p[2] };
+      }) : [];
+      var ckRows = (ckChk && ckChk.checked && levels.length > 0) ? (levels.length > 16 ? 2 : 1) : 0;
+      var barH = ckRows * 22;
+      var footerH = 26;
+      var canvas = document.createElement('canvas');
+      canvas.width = w; canvas.height = h + barH + footerH;
+      var ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      var mapRect = mapEl.getBoundingClientRect();
+      ctx.save();
+      ctx.beginPath(); ctx.rect(0, 0, w, h); ctx.clip();
+      var layersToDraw = (typeof activeBase.getLayers === 'function') ? activeBase.getLayers() : [activeBase];
+      layersToDraw.forEach(function(lyr) {
+        var tileContainer = (typeof lyr.getContainer === 'function') ? lyr.getContainer() : null;
+        if (tileContainer) {
+          tileContainer.querySelectorAll('img.leaflet-tile').forEach(function(tile) {
+            if (tile.complete && tile.naturalWidth > 0) {
+              var r = tile.getBoundingClientRect();
+              ctx.drawImage(tile, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+            }
+          });
+        }
+      });
+      if (rfOverlay) {
+        var ov = rfOverlay.getElement();
+        if (ov && ov.complete && ov.naturalWidth > 0) {
+          var ro = ov.getBoundingClientRect();
+          ctx.save();
+          ctx.globalAlpha = parseInt(opacitySlider.value, 10) / 100;
+          ctx.drawImage(ov, ro.left - mapRect.left, ro.top - mapRect.top, ro.width, ro.height);
+          ctx.restore();
+        }
+      }
+      var pt = map.latLngToContainerPoint([txLat, txLon]);
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+      ctx.fillStyle = '#ff2222'; ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = '#ffffff'; ctx.stroke();
+      var ckImg = document.getElementById('ck-legend-img');
+      if (ckChk && ckChk.checked && levels.length === 0 && ckImg && ckImg.complete && ckImg.naturalWidth > 0) {
+        var maxH = Math.min(180, h - 20);
+        var scale = maxH / ckImg.naturalHeight;
+        var cw = ckImg.naturalWidth * scale, ch = ckImg.naturalHeight * scale;
+        ctx.fillStyle = 'rgba(255,255,255,0.85)';
+        ctx.fillRect(8, h - ch - 12, cw + 8, ch + 8);
+        ctx.drawImage(ckImg, 12, h - ch - 8, cw, ch);
+      }
+      ctx.restore();
+      if (barH > 0) {
+        var perRow = Math.ceil(levels.length / ckRows);
+        var rowH = 22;
+        for (var rIdx = 0; rIdx < ckRows; rIdx++) {
+          var slice = levels.slice(rIdx * perRow, (rIdx + 1) * perRow);
+          var cellW = w / slice.length;
+          var y0 = h + rIdx * rowH;
+          var fontPx = Math.max(8, Math.min(11, Math.floor(cellW / 5.5)));
+          ctx.font = 'bold ' + fontPx + 'px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          for (var cIdx = 0; cIdx < slice.length; cIdx++) {
+            var x0 = cIdx * cellW;
+            ctx.fillStyle = slice[cIdx].bg;
+            ctx.fillRect(x0, y0, cellW, rowH);
+            ctx.strokeStyle = '#444444';
+            ctx.lineWidth = 1;
+            ctx.strokeRect(x0, y0, cellW, rowH);
+            ctx.fillStyle = slice[cIdx].fg;
+            ctx.fillText(slice[cIdx].label, x0 + cellW / 2, y0 + rowH / 2);
+          }
+        }
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+      }
+      ctx.fillStyle = '#222222';
+      ctx.fillRect(0, h + barH, w, footerH);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '12px Helvetica, Arial, sans-serif';
+      ctx.fillText(app.dataset.meta, 10, h + barH + 17);
+      var statusEl = document.getElementById('shot-status');
+      try {
+        var jpegUrl = canvas.toDataURL('image/jpeg', 0.92);
+        document.getElementById('shot-preview').src = jpegUrl;
+        var dl = document.getElementById('shot-download');
+        dl.href = jpegUrl;
+        dl.download = 'LRLoss-topo-' + app.dataset.lat + '_' + app.dataset.lon + '.jpg';
+        statusEl.textContent = 'Captured ' + w + 'x' + (h + barH + footerH) + ' JPEG.';
+      } catch (err) {
+        statusEl.textContent = 'Unable to export JPEG (CORS blocked by active tile server): ' + err.message;
+      }
+      lrSwitchTab('shot');
+    }, wasMapHidden ? 350 : 20);
+  };
+})();
+</script>
+SHOT_HTML
+  }
+
+  print {$page_fh} "<br><center><a href=\"$esc_dir/LRLoss.pdf\"><font face=\"Helvetica\"><b>PDF File</b></font></a></center>\n";
+  print {$page_fh} "</center></body></html>\n";
+  close($page_fh) or die "Can't close page.html.tmp: $!\n";
+  rename("page.html.tmp", "page.html") or die "Can't rename page.html: $!\n";
+  write_status("DONE");
+};
+
+if ($@) {
+  my $err = "$@";
+  if (open(my $efh, ">", "error.txt")) {
+    print {$efh} $err;
+    close($efh);
+  }
+}
+
+POSIX::_exit(0);
