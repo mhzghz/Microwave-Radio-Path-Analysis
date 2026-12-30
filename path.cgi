@@ -9849,7 +9849,7 @@ KML
     my ($b2_lat, $b2_lonw) = _direct_point($LAT1, -$LON1_geo, $r_beam_km, $AZSP + $half_bw);
     my $b1_lon = -$b1_lonw;
     my $b2_lon = -$b2_lonw;
-    my $kmz_btn = $has_kmz ? q{<a class="btn" href="DirMap.kmz" download>Download KMZ</a> } : "";
+    my $kmz_btn = $has_kmz ? q{<a class="btn" href="DirMap.kmz" target="_blank">Download KMZ</a> } : "";
     my $leg_html = (-f "DirMap-legend.png") ? q{<div id="legbox"><img src="DirMap-legend.png" alt="dBm Color Scale"></div>} : "";
 	my $js_esc = sub { my ($v) = @_; $v //= ""; $v =~ s/\\/\\\\/g; $v =~ s/'/\\'/g; $v =~ s/</\\u003c/g; $v =~ s/>/\\u003e/g; return $v; };
     my $jtx = $js_esc->($tx_name);
@@ -9883,7 +9883,7 @@ KML
 <div id="hdr">
   <b>$jpr</b> &mdash; $jtx Directional Rx Power ($frq_mhz MHz, Az: $AZSP&deg;, $jbw)<br>
   <label>RF Opacity: <input id="op" type="range" min="0" max="100" value="65" style="vertical-align:middle"> <span id="opv">65%</span></label>
-  <a class="btn" href="DirMap.kml" download>Download KML</a> $kmz_btn
+  <a class="btn" href="DirMap.kml" target="_blank">Download KML</a> $kmz_btn
  <button class="btn" id="savejpg" type="button">Save JPEG</button>
 </div>
 $leg_html
@@ -10163,7 +10163,7 @@ KML
     $has_kmz = 1 if -f "TopoMap.kmz";
   }
 
-  my $kmz_btn     = $has_kmz ? q{<a class="btn" href="TopoMap.kmz" download>Download KMZ</a> } : "";
+  my $kmz_btn     = $has_kmz ? q{<a class="btn" href="TopoMap.kmz" target="_blank">Download KMZ</a> } : "";
   my $default_var = ($country_tx eq "United States") ? "usgsTopo" : "otm";
 
   if (open(my $tvh, ">", "TopoMap_viewer.html")) {
@@ -10188,7 +10188,7 @@ KML
 <body>
 <div id="hdr">
   <b>$jpr</b> &mdash; $jtx to $jrx ($dist_mi mi / $dist_km km, $frq_mhz MHz, Az: $AZSP&deg; / $AZLP&deg;)
-  <a class="btn" href="TopoMap.kml" download>Download KML</a> $kmz_btn
+  <a class="btn" href="TopoMap.kml" target="_blank">Download KML</a> $kmz_btn
   <button class="btn" id="savejpg" type="button">Save JPEG</button><br><span style="font-size:11px;">Fresnel Clearance: <span style="color:#00B000;font-weight:bold;">&#9632; &ge;60% Clear</span> &nbsp; <span style="color:#D4A000;font-weight:bold;">&#9632; 0&ndash;60%</span> &nbsp; <span style="color:#E00000;font-weight:bold;">&#9632; &lt;0% Blocked</span></span>
 </div>
 <div id="map"></div>
@@ -11878,7 +11878,7 @@ KML
   }
 
   if (-f $ge_kmz) {
-    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kmz\" target=\"_blank\"><b>Google Earth 3D Fresnel Path (KMZ)</b></a>&nbsp;&nbsp;|&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" download><b>(KML)</b></a></p>\n";
+    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kmz\" target=\"_blank\"><b>Google Earth 3D Fresnel Path (KMZ)</b></a>&nbsp;&nbsp;|&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" target=\"_blank\"><b>(KML)</b></a></p>\n";
   }
   elsif (-f $ge_kml) {
     print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" target=\"_blank\"><b>Google Earth 3D Fresnel Path (KML)</b></a></p>\n";
