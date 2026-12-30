@@ -936,6 +936,7 @@ sub render_topo_path_map {
   return 1;
 }
 
+
 sub render_path_profile {
   my ($out_png, $prof_file, $ref_file, $curv_file, $clut_file, $r_label, $t_label, $az_deg) = @_;
   return 0 unless -f $prof_file && -f $ref_file && -f $curv_file;
@@ -11309,7 +11310,7 @@ if (-f "$outpdf") {
 }
 
 if (-f "summary.json") {
-  print "<br><br><a href=\"tmp/$mon-$mday/$RAN/summary.json\" download><b>Download Link Summary (JSON)</b></a>\n";
+  print "<br><br><a href=\"tmp/$mon-$mday/$RAN/summary.json\" target=\"_blank\"><b>Download Link Summary (JSON)</b></a>\n";
 }
 
 if (-f "TopoMap_viewer.html") {
@@ -11877,10 +11878,10 @@ KML
   }
 
   if (-f $ge_kmz) {
-    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kmz\" download><b>Google Earth 3D Fresnel Path (KMZ)</b></a>&nbsp;&nbsp;|&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" download><b>(KML)</b></a></p>\n";
+    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kmz\" target=\"_blank\"><b>Google Earth 3D Fresnel Path (KMZ)</b></a>&nbsp;&nbsp;|&nbsp;&nbsp;<a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" download><b>(KML)</b></a></p>\n";
   }
   elsif (-f $ge_kml) {
-    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" download><b>Google Earth 3D Fresnel Path (KML)</b></a></p>\n";
+    print "<p><a href=\"tmp/$mon-$mday/$RAN/$ge_kml\" target=\"_blank\"><b>Google Earth 3D Fresnel Path (KML)</b></a></p>\n";
   }
 }
 
