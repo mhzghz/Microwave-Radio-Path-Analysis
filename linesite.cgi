@@ -578,7 +578,7 @@ eval {
     "-d", $active_dir, @extra_geo_args
   );
 
-  write_status("Generating Line-of-Sight map overlay (2/2)...");
+  write_status("Generating Line-of-Sight Map Overlay (2/2)...");
   run_quiet(
     $splat, @hd_args,
     "-t", @qth_files,

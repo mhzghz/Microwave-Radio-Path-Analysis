@@ -373,7 +373,7 @@ print <<EOF;
 
 <ul>
 <li><a href="http://gbppr.ddns.net/path.main.cgi"><b>Microwave Radio Path Analysis</b></a></li>
-<li><a href="linesite.main.cgi">Line-of-Sight Path Analysis</a></li>
+<li><a href="http://gbppr.ddns.net/linesite.main.cgi"><b>Line-of-Sight Path Analysis</b></a></li>
 </ul>
 </blockquote>
 
