@@ -1083,6 +1083,9 @@ print <<EOF;
 <p>The "reflection point" is highly dependant on your antenna's radiation pattern.&nbsp;&nbsp;Your antenna may still "see" a reflection point, even with a narrower beamwidth.&nbsp;&nbsp;Note that a <i>clear</i> reflection point is actually a <i>bad</i> thing, as it opens the path up to potential destructive interference.&nbsp;&nbsp;You want a "blocked" reflected path, preferably with low-reflection coefficient clutter.&nbsp;&nbsp;(Based on <a href="http://www.gbppr.net/splat/Lenkurt1.pdf">GTE Lenkurt - 1970</a>).</p>
 
 <p>AGL- Above Ground Level.&nbsp;&nbsp;Height above common ground to the midpoint of the radiating antenna.&nbsp;&nbsp;AMSL - Above Mean Sea Level.&nbsp;&nbsp;Height referenced above sea level, or zero elevation.</p>
+
+<p><a href="http://gbppr.ddns.net/longley.main.cgi"><b>Longley-Rice Path Loss Analysis</b></a></p>
+<p><a href="http://gbppr.ddns.net/linesite.main.cgi"><b>Line-of-Sight Path Analysis Analysis</b></a></p>
 </blockquote>
 
 </font>

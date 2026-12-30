@@ -46,7 +46,6 @@ print <<EOF;
 <br>
 
 <center>
-<p><b><font color="red">EXPERIMENTAL - WORK IN PROGRESS - MAY GIVE WEIRD RESULTS</font></b></p>
 <p><a href="../pics/example/LOSMap.png"><img src="$pic" height="480" width="640" border="0" alt="line-of-sight"></a></p>
 </center>
 

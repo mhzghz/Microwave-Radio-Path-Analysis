@@ -607,10 +607,6 @@ sub run_splat_topo {
   }
   return 0 unless $cov_img;
 
-  # my $probe_cov = sub { ... }; is an anonymous subroutine (closure) stored in a lexical variable. 
-  # It lets you call the exact same convert probe both before and after the retry without duplicating code, and it automatically
-  # sees $cov_img from the enclosing run_splat_topo scope.
-
   my $probe_cov = sub {
     my ($w, $h, $p0, $tr) = (0, 0, "", "");
     if (open(my $id_fh, "-|", "/usr/bin/convert", "-quiet", $cov_img, "-depth", "8", "-fuzz", "5%",

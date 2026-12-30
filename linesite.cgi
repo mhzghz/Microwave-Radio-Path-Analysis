@@ -602,7 +602,7 @@ eval {
   my $overlay_file        = "LOSMap-ngs.png";
   my $overlay_transparent = 0;
   if (-f $overlay_file && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) {
-    write_status("Preparing map overlay image...");
+    write_status("Preparing Map Overlay Image...");
     my $gdal_translate = find_bin('gdal_translate');
     my $gdalwarp       = find_bin('gdalwarp');
     my $magick         = find_bin('convert', 'magick');
