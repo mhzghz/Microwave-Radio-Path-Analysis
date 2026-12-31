@@ -51,7 +51,7 @@ print <<EOF;
 <br>
 <table border="2" cellpadding="8">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="5"><b>Transmitter Site</b></font></td>
+<td colspan="10" bgcolor="#7EBDE5" align="center"><font size="5"><b>Transmitter Site</b></font></td>
 </tr>
 </table>
 
@@ -109,7 +109,7 @@ print <<EOF;
 <br><br>
 <table border="2" cellpadding="8">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Receiver Information</b></font></td>
+<td colspan="10" bgcolor="#7EBDE5" align="center"><font size="4"><b>Receiver Information</b></font></td>
 </tr>
 </table>
 
@@ -136,7 +136,7 @@ print <<EOF;
 <br><br>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Longley-Rice Environmental Parameters</b></font></td>
+<td colspan="10" bgcolor="#7EBDE5" align="center"><font size="4"><b>Longley-Rice Environmental Parameters</b></font></td>
 </tr>
 </table>
 
@@ -227,7 +227,7 @@ print <<EOF;
 <br><br>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="aqua" align="center"><font size="4"><b>Miscellaneous</b></font></td>
+<td colspan="10" bgcolor="#7EBDE5" align="center"><font size="4"><b>Miscellaneous</b></font></td>
 </tr>
 </table>
 

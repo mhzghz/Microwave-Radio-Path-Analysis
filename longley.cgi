@@ -16,7 +16,7 @@ select STDOUT;
 $| = 1;
 
 use CGI;
-use File::Copy qw(move);
+use File::Copy qw(copy move);
 use File::Path qw(mkpath);
 use File::Temp qw(tempdir);
 use Geo::Coder::OSM; # for lat/lon to state decoding / Install: sudo cpan Geo::Coder::OSM
@@ -95,6 +95,142 @@ sub write_status {
     close($fh);
     rename("status.txt.tmp", "status.txt");
   }
+}
+
+sub run_splat_parallel {
+  my ($jobs_ref) = @_;
+  my $total = scalar(@$jobs_ref);
+  return unless $total > 0;
+
+  my %pids;
+  for my $j (0 .. $#$jobs_ref) {
+    my $jdir = "_j$j";
+    mkdir $jdir or die "Can't mkdir $jdir: $!";
+    copy("tx.qth", "$jdir/tx.qth") or die "Can't copy tx.qth to $jdir: $!";
+    copy("tx.lrp", "$jdir/tx.lrp") or die "Can't copy tx.lrp to $jdir: $!";
+
+    my @args = @{$jobs_ref->[$j]{args}};
+    my $pid  = fork();
+    if (!defined $pid) {
+      die "Can't fork splat job $j: $!";
+    }
+    if ($pid == 0) {
+      chdir $jdir or POSIX::_exit(1);
+      open(STDIN,  "<", "/dev/null");
+      open(STDOUT, ">", "/dev/null");
+      open(STDERR, ">", "/dev/null");
+      exec { $splat } $splat, @args;
+      POSIX::_exit(127);
+    }
+    $pids{$pid} = $j;
+  }
+
+  my $done = 0;
+  write_status("Running $total SPLAT! Plots in Parallel (0/$total complete)...");
+  while (%pids) {
+    my $kid = waitpid(-1, 0);
+    last if $kid <= 0;
+    if (exists $pids{$kid}) {
+      delete $pids{$kid};
+      $done++;
+      write_status("Running $total SPLAT! Plots in Parallel ($done/$total complete)...");
+    }
+  }
+
+  for my $j (0 .. $#$jobs_ref) {
+    my $jdir = "_j$j";
+    if (opendir(my $dh, $jdir)) {
+      while (my $f = readdir($dh)) {
+        next if $f eq '.' || $f eq '..' || $f eq 'tx.qth' || $f eq 'tx.lrp';
+        my $src = "$jdir/$f";
+        next unless -f $src;
+        if (($f eq 'Transmitter-site_report.txt' || $f eq 'tx.dcf') && -f $f) {
+          unlink $src;
+          next;
+        }
+        move($src, $f);
+      }
+      closedir($dh);
+    }
+    unlink "$jdir/tx.qth", "$jdir/tx.lrp";
+    rmdir $jdir;
+  }
+}
+
+sub parse_splat_palette {
+  my ($file, $unit) = @_;
+  my @levels;
+  if (-f $file && open(my $fh, "<", $file)) {
+    while (<$fh>) {
+      next if /^\s*(?:;|$)/;
+      if (/^\s*([-+]?\d+(?:\.\d+)?)\s*:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/) {
+        my ($val, $r, $g, $b) = ($1, $2 + 0, $3 + 0, $4 + 0);
+        $r = 255 if $r > 255;
+        $g = 255 if $g > 255;
+        $b = 255 if $b > 255;
+        my $hex  = sprintf("#%02x%02x%02x", $r, $g, $b);
+        my $luma = 0.299 * $r + 0.587 * $g + 0.114 * $b;
+        my $fg   = ($luma < 70) ? "#ffffff" : "#000000";
+        push @levels, { label => "${val}${unit}", hex => $hex, fg => $fg };
+      }
+    }
+    close($fh);
+  }
+  my $table_html = '';
+  if (@levels) {
+    $table_html = "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"margin:8px auto; border-collapse:collapse; font-family:Helvetica,Arial,sans-serif; font-size:11px;\"><tr>\n";
+    my $half = (@levels > 16) ? int((@levels + 1) / 2) : scalar(@levels);
+    for my $i (0 .. $#levels) {
+      $table_html .= "</tr><tr>\n" if ($i > 0 && $i == $half && @levels > 16);
+      my $lvl = $levels[$i];
+      $table_html .= "  <td bgcolor=\"$lvl->{hex}\" align=\"center\"><font color=\"$lvl->{fg}\" size=\"1\"><b>" . html_escape($lvl->{label}) . "</b></font></td>\n";
+    }
+    $table_html .= "</tr></table>\n";
+  }
+  my $data_str = join(',', map { "$_->{label}|$_->{hex}|$_->{fg}" } @levels);
+  return ($table_html, $data_str);
+}
+
+sub prep_overlay_png {
+  my ($raw_png, $out_prefix, $w, $s, $e, $n, $gdal_translate, $gdalwarp, $magick) = @_;
+  return ('', 0) unless -f $raw_png && defined $n && defined $s && defined $e && defined $w;
+  my $src_png = $raw_png;
+
+  if ($gdal_translate && $gdalwarp) {
+    my $t4326 = "${out_prefix}_4326.tif";
+    my $t3857 = "${out_prefix}_3857.tif";
+    my $p3857 = "${out_prefix}-3857.png";
+    my $rc1 = run_quiet(
+      $gdal_translate, "-of", "GTiff",
+      "-a_srs", "EPSG:4326", "-a_ullr", $w, $n, $e, $s,
+      $raw_png, $t4326
+    );
+    if ($rc1 == 0 && -f $t4326) {
+      my $rc2 = run_quiet(
+        $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
+        "-t_srs", "EPSG:3857", "-r", "near",
+        "-te_srs", "EPSG:4326", "-te", $w, $s, $e, $n,
+        "-overwrite", $t4326, $t3857
+      );
+      if ($rc2 == 0 && -f $t3857) {
+        my $rc3 = run_quiet($gdal_translate, "-of", "PNG", $t3857, $p3857);
+        if ($rc3 == 0 && -f $p3857) {
+          $src_png = $p3857;
+        }
+      }
+    }
+    unlink $t4326, $t3857;
+  }
+
+  if ($magick) {
+    my $map_png = "${out_prefix}-map.png";
+    my $rc4 = run_quiet($magick, $src_png, "-fuzz", "2%", "-transparent", "white", $map_png);
+    if ($rc4 == 0 && -f $map_png) {
+      unlink "${out_prefix}-3857.png", $raw_png;
+      return ($map_png, 1);
+    }
+  }
+  return ($src_png, 0);
 }
 
 my $q = CGI->new();
@@ -285,7 +421,7 @@ my $pid1 = fork();
 die "Cannot fork worker: $!" unless defined $pid1;
 if ($pid1 > 0) {
   waitpid($pid1, 0);
-  my $esc_job = html_escape($job_id);
+  my $esc_job  = html_escape($job_id);
   my $esc_mode = html_escape($quality);
   print <<"SPINNER_HTML";
 <!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN">
@@ -434,7 +570,6 @@ eval {
     $frq_mhz = sprintf "%.4f", $frq;
     $frq_ghz = sprintf "%.4f", $frq / 1000;
   }
-
 
   my %K_MAP = (
     "5/12"     => 0.417,
@@ -606,6 +741,7 @@ eval {
     my $geocoder = Geo::Coder::OSM->new();
     if ($geocoder && $geocoder->can('ua') && $geocoder->ua) {
       $geocoder->ua->timeout(5);
+      $geocoder->ua->agent("GBPPR-SPLAT-CGI/1.0 (+https://www.gbppr.net)");
     }
     my $result = $geocoder->reverse_geocode(lat => $LAT1, lon => $LON1_geo);
     if ($result && ref($result->{address}) eq 'HASH') {
@@ -698,32 +834,25 @@ eval {
   print {$lr_fh} "$diecon\n$earcon\n$nunits\n$frq_mhz\n$cli\n$ant\n$si\n$ti\n$erp_w\n";
   close($lr_fh) or die "Can't close tx.lrp: $!\n";
 
-  ## Run SPLAT!
+  ## Run SPLAT! jobs in parallel across isolated scratch subdirs
   #
   my @warnings;
+  my $is_hd = ($country eq "United States" && $quality eq "High / Slow") ? 1 : 0;
   my $qual;
-  if ($country eq "United States" && $quality eq "High / Slow") {
+  my @splat_jobs;
+
+  if ($is_hd) {
     my $check = sprintf "%s/%.f_%.f_%.f_%.f-hd.sdf",
       $splatdirhd, $LAT1_D, ($LAT1_D + 1), $LON1_D, ($LON1_D + 1);
     if (!-f $check) {
       push @warnings, "<p><font color=\"red\"><b>HD Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
     }
-    write_status("Generating HD Path Loss Plot (1/3)...");
-    run_quiet(
-      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-sc", "-dbm", "-kml", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss1", "-d", $splatdirhd, @extra_geo_args
-    );
-    write_status("Generating HD Line-of-Sight Plot (2/3)...");
-    run_quiet(
-      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-sc", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss2", "-d", $splatdirhd, @extra_geo_args
-    );
+    push @splat_jobs,
+      { args => [ "-hd", "-sdelim", "_", "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-sc", "-dbm", "-kml", "-png", "-imperial", "-m", $k, "-o", "LRLoss1", "-d", $splatdirhd, @extra_geo_args ] },
+      { args => [ "-hd", "-sdelim", "_", "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-sc", "-png", "-imperial", "-m", $k, "-o", "LRLoss2", "-d", $splatdirhd, @extra_geo_args ] },
+      { args => [ "-hd", "-sdelim", "_", "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial", "-m", $k, "-o", "LRLoss1-ngs", "-d", $splatdirhd ] },
+      { args => [ "-hd", "-sdelim", "_", "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-ngs", "-sc", "-png", "-imperial", "-m", $k, "-o", "LRLoss2-ngs", "-d", $splatdirhd ] },
+      { args => [ "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-ngs", "-sc", "-dbm", "-png", "-imperial", "-m", $k, "-o", "LRLoss1-std-ngs", "-d", $splatdir ] };
     $qual = "SRTMv3 1 Arc-Second Resolution (HD)";
   }
   else {
@@ -734,46 +863,15 @@ eval {
         push @warnings, "<p><font color=\"red\"><b>Elevation Data Unavailable for: " . html_escape($check) . "</b></font></p>\n";
       }
     }
-    write_status("Generating Path Loss Plot (1/3)...");
-    run_quiet(
-      $splat, "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-sc", "-dbm", "-kml", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss1", "-d", $splatdir, @extra_geo_args
-    );
-    write_status("Generating Line-of-Sight Plot (2/3)...");
-    run_quiet(
-      $splat, "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-sc", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss2", "-d", $splatdir, @extra_geo_args
-    );
+    push @splat_jobs,
+      { args => [ "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-sc", "-dbm", "-kml", "-png", "-imperial", "-m", $k, "-o", "LRLoss1", "-d", $splatdir, @extra_geo_args ] },
+      { args => [ "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-sc", "-png", "-imperial", "-m", $k, "-o", "LRLoss2", "-d", $splatdir, @extra_geo_args ] },
+      { args => [ "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial", "-m", $k, "-o", "LRLoss1-ngs", "-d", $splatdir ] },
+      { args => [ "-t", "tx.qth", "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft, "-ngs", "-sc", "-png", "-imperial", "-m", $k, "-o", "LRLoss2-ngs", "-d", $splatdir ] };
     $qual = "SRTMv3 3 Arc-Second Resolution (Standard)";
   }
 
-  ## Generate RF-only overlay (-ngs) and map bounds for interactive Leaflet view
-  #
-  write_status("Generating RF Contour Overlay (3/3)...");
-  if ($country eq "United States" && $quality eq "High / Slow") {
-    run_quiet(
-      $splat, "-hd", "-sdelim", "_", "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss1-ngs", "-d", $splatdirhd
-    );
-  }
-  else {
-    run_quiet(
-      $splat, "-t", "tx.qth",
-      "-L", $rx_ant_ht_ft, "-R", $cov_mi, "-gc", $gc_ft,
-      "-ngs", "-sc", "-dbm", "-kml", "-png", "-imperial",
-	  "-m", $k,
-      "-o", "LRLoss1-ngs", "-d", $splatdir
-    );
-  }
+  run_splat_parallel(\@splat_jobs);
 
   my ($kml_north, $kml_south, $kml_east, $kml_west);
   my $kml_src = (-f "LRLoss1-ngs.kml") ? "LRLoss1-ngs.kml" : "LRLoss1.kml";
@@ -787,84 +885,19 @@ eval {
     ($kml_west)  = $kml =~ m{<west>\s*([-+]?\d+(?:\.\d+)?)\s*</west>}i;
   }
 
-  my $overlay_file        = "LRLoss1-ngs.png";
-  my $overlay_transparent = 0;
-  if (-f $overlay_file && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) {
-    write_status("Preparing Map Overlay Image...");
-    my $gdal_translate = find_bin('gdal_translate');
-    my $gdalwarp       = find_bin('gdalwarp');
-    my $magick         = find_bin('convert', 'magick');
-    my $src_png        = $overlay_file;
+  write_status("Preparing Map Overlay Images...");
+  my $gdal_translate = find_bin('gdal_translate');
+  my $gdalwarp       = find_bin('gdalwarp');
+  my $magick         = find_bin('convert', 'magick');
 
-    if ($gdal_translate && $gdalwarp) {
-      my $rc1 = run_quiet(
-        $gdal_translate, "-of", "GTiff",
-        "-a_srs", "EPSG:4326",
-        "-a_ullr", $kml_west, $kml_north, $kml_east, $kml_south,
-        $overlay_file, "overlay_4326.tif"
-      );
-      if ($rc1 == 0 && -f "overlay_4326.tif") {
-        my $rc2 = run_quiet(
-          $gdalwarp, "-t_srs", "EPSG:3857", "-r", "near",
-          "-te_srs", "EPSG:4326",
-          "-te", $kml_west, $kml_south, $kml_east, $kml_north,
-          "-overwrite", "overlay_4326.tif", "overlay_3857.tif"
-        );
-        if ($rc2 == 0 && -f "overlay_3857.tif") {
-          my $rc3 = run_quiet($gdal_translate, "-of", "PNG", "overlay_3857.tif", "LRLoss1-3857.png");
-          if ($rc3 == 0 && -f "LRLoss1-3857.png") {
-            $src_png = "LRLoss1-3857.png";
-          }
-        }
-      }
-    }
+  my ($ov1_file, $ov1_trans)       = prep_overlay_png("LRLoss1-ngs.png",     "LRLoss1",     $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
+  my ($ov2_file, $ov2_trans)       = prep_overlay_png("LRLoss2-ngs.png",     "LRLoss2",     $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
+  my ($ov_std_file, $ov_std_trans) = prep_overlay_png("LRLoss1-std-ngs.png", "LRLoss1-std", $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
 
-    if ($magick) {
-      my $rc4 = run_quiet($magick, $src_png, "-fuzz", "2%", "-transparent", "white", "LRLoss1-map.png");
-      if ($rc4 == 0 && -f "LRLoss1-map.png") {
-        $overlay_file        = "LRLoss1-map.png";
-        $overlay_transparent = 1;
-      }
-      else {
-        $overlay_file = $src_png;
-      }
-    }
-    else {
-      $overlay_file = $src_png;
-    }
-  }
-
-  ## Parse tx.dcf color key so it can be rendered horizontally
+  ## Parse tx.dcf (dBm) and tx.lcf (Path Loss dB) color keys
   #
-  my @dcf_levels;
-  if (-f "tx.dcf" && open(my $dcf_fh, "<", "tx.dcf")) {
-    while (<$dcf_fh>) {
-      next if /^\s*(?:;|$)/;
-      if (/^\s*([-+]?\d+(?:\.\d+)?)\s*:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/) {
-        my ($val, $r, $g, $b) = ($1, $2 + 0, $3 + 0, $4 + 0);
-        $r = 255 if $r > 255;
-        $g = 255 if $g > 255;
-        $b = 255 if $b > 255;
-        my $hex  = sprintf("#%02x%02x%02x", $r, $g, $b);
-        my $luma = 0.299 * $r + 0.587 * $g + 0.114 * $b;
-        my $fg   = ($luma < 70) ? "#ffffff" : "#000000";
-        push @dcf_levels, { label => "${val}dBm", hex => $hex, fg => $fg };
-      }
-    }
-    close($dcf_fh);
-  }
-  my $ck_table_html = '';
-  if (@dcf_levels) {
-    $ck_table_html = "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"margin:8px auto; border-collapse:collapse; font-family:Helvetica,Arial,sans-serif; font-size:11px;\"><tr>\n";
-    my $half = (@dcf_levels > 16) ? int((@dcf_levels + 1) / 2) : scalar(@dcf_levels);
-    for my $i (0 .. $#dcf_levels) {
-      $ck_table_html .= "</tr><tr>\n" if ($i > 0 && $i == $half && @dcf_levels > 16);
-      my $lvl = $dcf_levels[$i];
-      $ck_table_html .= "  <td bgcolor=\"$lvl->{hex}\" align=\"center\"><font color=\"$lvl->{fg}\" size=\"1\"><b>" . html_escape($lvl->{label}) . "</b></font></td>\n";
-    }
-    $ck_table_html .= "</tr></table>\n";
-  }
-  my $dcf_data_str = join(',', map { "$_->{label}|$_->{hex}|$_->{fg}" } @dcf_levels);
+  my ($dcf_table_html, $dcf_data_str) = parse_splat_palette("tx.dcf", "dBm");
+  my ($lcf_table_html, $lcf_data_str) = parse_splat_palette("tx.lcf", "dB");
 
   my $site_report = '';
   my $report_file = "Transmitter-site_report.txt";
@@ -909,7 +942,7 @@ eval {
       $nunits,
       $sit,
       $time,
-	  $k_str,
+      $k_str,
       $gc_ft, $gc_m,
       $erp_dbm, $erp_mw,
       $erp_dbw, $erp_w,
@@ -942,14 +975,23 @@ eval {
 HTML_HEAD
   print {$html_fh} $summary_pre;
   print {$html_fh} "</pre></td></tr></table>\n";
-  if ($ck_table_html) {
-    print {$html_fh} "<br><center>$ck_table_html</center>\n";
+  if ($dcf_table_html) {
+    print {$html_fh} "<br><center><b>Received Signal Power (dBm)</b>$dcf_table_html</center>\n";
     print {$html_fh} "<center><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
   }
   else {
-    print {$html_fh} "<br><center><img src=\"LRLoss1-ck.png\" height=\"480\"><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"LRLoss1-ck.png\" height=\"480\"><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
   }
-  print {$html_fh} "<br><center><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+  if ($lcf_table_html) {
+    print {$html_fh} "<br><center><b>Path Loss (dB)</b>$lcf_table_html</center>\n";
+    print {$html_fh} "<center><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+  }
+  elsif (-f "LRLoss2-ck.png") {
+    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2-ck.png\" height=\"480\"><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+  }
+  else {
+    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+  }
   print {$html_fh} "</center></body></html>\n";
   close($html_fh) or die "Can't close index.html: $!\n";
 
@@ -964,6 +1006,37 @@ HTML_HEAD
   );
   if (-f "LRLoss1.kml") {
     move("LRLoss1.kml", "LRLoss.kml");
+  }
+
+  ## Build available interactive overlays list
+  #
+  my @overlays;
+  if ($ov1_file ne '' && -f $ov1_file) {
+    push @overlays, {
+      key   => 'dbm_primary',
+      label => $is_hd ? 'Signal Power (dBm) - HD 1"' : 'Signal Power (dBm) - Standard 3"',
+      url   => "$work_dir/$ov1_file",
+      trans => $ov1_trans,
+      ck    => 'dcf',
+    };
+  }
+  if ($ov_std_file ne '' && -f $ov_std_file) {
+    push @overlays, {
+      key   => 'dbm_std',
+      label => 'Signal Power (dBm) - Standard 3"',
+      url   => "$work_dir/$ov_std_file",
+      trans => $ov_std_trans,
+      ck    => 'dcf',
+    };
+  }
+  if ($ov2_file ne '' && -f $ov2_file) {
+    push @overlays, {
+      key   => 'db_loss',
+      label => $is_hd ? 'Path Loss (dB) - HD 1"' : 'Path Loss (dB) - Standard 3"',
+      url   => "$work_dir/$ov2_file",
+      trans => $ov2_trans,
+      ck    => 'lcf',
+    };
   }
 
   ## Build final results web page atomically into page.html
@@ -1002,24 +1075,27 @@ WEB_HEAD
   print {$page_fh} $summary_pre;
   print {$page_fh} "</pre></td></tr></table>\n";
 
-  my $has_map_overlay = (-f $overlay_file && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) ? 1 : 0;
+  my $has_map_overlay = (@overlays > 0 && defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) ? 1 : 0;
   if ($has_map_overlay) {
-    my $esc_overlay = html_escape($overlay_file);
-    my $esc_ck      = html_escape("$work_dir/LRLoss1-ck.png");
-    my $esc_meta    = html_escape("Lat: $LAT1 | Lon: $LON1_geo | Freq: $frq_mhz MHz | ERP: $erp_w W | GBPPR Radiation Laboratory");
-    my $def_base    = ($country eq "United States") ? "usgs" : "esri";
+    my $overlays_str = join(';', map {
+      join('|', $_->{key}, $_->{label}, $_->{url}, $_->{trans}, $_->{ck})
+    } @overlays);
+    my $esc_ck   = html_escape("$work_dir/LRLoss1-ck.png");
+    my $esc_meta = html_escape("Lat: $LAT1 | Lon: $LON1_geo | Freq: $frq_mhz MHz | ERP: $erp_w W | GBPPR Radiation Laboratory");
+    my $def_base = ($country eq "United States") ? "usgs" : "esri";
+
     print {$page_fh} qq{<div class="lr-tabs" id="lrloss-app"\n};
-    print {$page_fh} qq{  data-overlay="$esc_dir/$esc_overlay"\n};
-    print {$page_fh} qq{  data-transparent="$overlay_transparent"\n};
-    print {$page_fh} qq{  data-north="} . html_escape($kml_north) . qq{"\n};
-    print {$page_fh} qq{  data-south="} . html_escape($kml_south) . qq{"\n};
-    print {$page_fh} qq{  data-east="}  . html_escape($kml_east)  . qq{"\n};
-    print {$page_fh} qq{  data-west="}  . html_escape($kml_west)  . qq{"\n};
-    print {$page_fh} qq{  data-lat="}   . html_escape($LAT1)      . qq{"\n};
-    print {$page_fh} qq{  data-lon="}   . html_escape($LON1_geo)  . qq{"\n};
+    print {$page_fh} qq{  data-overlays="}     . html_escape($overlays_str) . qq{"\n};
+    print {$page_fh} qq{  data-north="}        . html_escape($kml_north)    . qq{"\n};
+    print {$page_fh} qq{  data-south="}        . html_escape($kml_south)    . qq{"\n};
+    print {$page_fh} qq{  data-east="}         . html_escape($kml_east)     . qq{"\n};
+    print {$page_fh} qq{  data-west="}         . html_escape($kml_west)     . qq{"\n};
+    print {$page_fh} qq{  data-lat="}          . html_escape($LAT1)         . qq{"\n};
+    print {$page_fh} qq{  data-lon="}          . html_escape($LON1_geo)     . qq{"\n};
     print {$page_fh} qq{  data-ck="$esc_ck"\n};
     print {$page_fh} qq{  data-meta="$esc_meta"\n};
-    print {$page_fh} qq{  data-dcf="}   . html_escape($dcf_data_str) . qq{"\n};
+    print {$page_fh} qq{  data-dcf="}          . html_escape($dcf_data_str) . qq{"\n};
+    print {$page_fh} qq{  data-lcf="}          . html_escape($lcf_data_str) . qq{"\n};
     print {$page_fh} qq{  data-default-base="$def_base">\n};
     print {$page_fh} <<'MAP_HTML';
   <button type="button" class="lr-tab-btn active" data-tab="map" onclick="lrSwitchTab('map')">Interactive Topo Map</button>
@@ -1028,18 +1104,35 @@ WEB_HEAD
 </div>
 <div id="tab-map" class="lr-tab-panel active">
   <div class="lr-controls">
-    <label>Overlay Opacity: <input type="range" id="lr-opacity" min="0" max="100" value="65"> <span id="lr-opacity-val">65%</span></label>
+    <label>Overlay:
+      <select id="lr-overlay-select" style="font-size:13px; padding:2px 4px;">
+MAP_HTML
+    for my $i (0 .. $#overlays) {
+      my $ov  = $overlays[$i];
+      my $sel = ($i == 0) ? " selected" : "";
+      print {$page_fh} "        <option value=\"" . html_escape($ov->{key}) . "\"$sel>" . html_escape($ov->{label}) . "</option>\n";
+    }
+    print {$page_fh} <<'MAP_HTML_MID';
+      </select>
+    </label>
+    <label>Opacity: <input type="range" id="lr-opacity" min="0" max="100" value="65"> <span id="lr-opacity-val">65%</span></label>
     <label><input type="checkbox" id="lr-shot-ck" checked> Include Color Key in Screenshot</label>
     <button type="button" class="lr-btn" onclick="lrCaptureAndShow()">Save JPEG Screenshot</button>
   </div>
   <div id="lrloss-map"></div>
   <div style="margin-top:8px;">
-MAP_HTML
-    if ($ck_table_html) {
-      print {$page_fh} $ck_table_html;
+MAP_HTML_MID
+    if ($dcf_table_html) {
+      print {$page_fh} "    <div id=\"lr-ck-dcf\">$dcf_table_html</div>\n";
     }
     else {
-      print {$page_fh} "    <img id=\"ck-legend-img\" src=\"$esc_dir/LRLoss1-ck.png\" height=\"180\" alt=\"Signal Level Color Key\">\n";
+      print {$page_fh} "    <div id=\"lr-ck-dcf\"><img id=\"ck-legend-img\" src=\"$esc_dir/LRLoss1-ck.png\" height=\"180\" alt=\"Signal Level Color Key\"></div>\n";
+    }
+    if ($lcf_table_html) {
+      print {$page_fh} "    <div id=\"lr-ck-lcf\" style=\"display:none;\">$lcf_table_html</div>\n";
+    }
+    elsif (-f "LRLoss2-ck.png") {
+      print {$page_fh} "    <div id=\"lr-ck-lcf\" style=\"display:none;\"><img src=\"$esc_dir/LRLoss2-ck.png\" height=\"180\" alt=\"Path Loss Color Key\"></div>\n";
     }
     print {$page_fh} <<'MAP_HTML2';
   </div>
@@ -1048,14 +1141,24 @@ MAP_HTML
 MAP_HTML2
   }
 
-  if ($ck_table_html) {
-    print {$page_fh} "<br><center>$ck_table_html</center>\n";
-    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a></center>\n";
+  my $esc_qual = html_escape($qual);
+  if ($dcf_table_html) {
+    print {$page_fh} "<br><center><b>Received Signal Power (dBm)</b>$dcf_table_html</center>\n";
+    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
   }
   else {
-    print {$page_fh} "<br><center><img src=\"$esc_dir/LRLoss1-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a></center>\n";
+    print {$page_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"$esc_dir/LRLoss1-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
   }
-  print {$page_fh} "<br><center><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a></center>\n";
+  if ($lcf_table_html) {
+    print {$page_fh} "<br><center><b>Path Loss (dB)</b>$lcf_table_html</center>\n";
+    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+  }
+  elsif (-f "LRLoss2-ck.png") {
+    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"$esc_dir/LRLoss2-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+  }
+  else {
+    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+  }
 
   if ($has_map_overlay) {
     print {$page_fh} <<'SHOT_HTML';
@@ -1075,6 +1178,15 @@ MAP_HTML2
   var bounds = L.latLngBounds([parseFloat(app.dataset.south), parseFloat(app.dataset.west)], [parseFloat(app.dataset.north), parseFloat(app.dataset.east)]);
   var txLat = parseFloat(app.dataset.lat);
   var txLon = parseFloat(app.dataset.lon);
+  var overlaysMap = {};
+  var overlayList = (app.dataset.overlays || '').split(';').filter(Boolean).map(function(item) {
+    var p = item.split('|');
+    var o = { key: p[0], label: p[1], url: p[2], trans: p[3] === '1', ck: p[4] };
+    overlaysMap[o.key] = o;
+    return o;
+  });
+  if (overlayList.length === 0) return;
+
   var baseLayers = {
     "USGS US Topo": L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, crossOrigin: 'anonymous', attribution: 'USGS The National Map' }),
     "USGS Imagery + Labels": L.layerGroup([
@@ -1086,21 +1198,48 @@ MAP_HTML2
     "Esri World Topo": L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 18, crossOrigin: 'anonymous', attribution: 'Esri, HERE, Garmin' }),
     "OpenStreetMap": L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, crossOrigin: 'anonymous', attribution: '&copy; OpenStreetMap contributors' })
   };
-  var activeBase = (app.dataset.defaultBase === 'usgs') ? baseLayers["USGS US Topo"] : baseLayers["Esri World Topo"];
+  var activeBase = (app.dataset.defaultBase === 'usgs') ? baseLayers["Esri World Imagery"] : baseLayers["Esri World Topo"];
   var map = L.map('lrloss-map', { layers: [activeBase] });
   map.fitBounds(bounds);
   map.on('baselayerchange', function(e) { activeBase = e.layer; });
   L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
   L.circleMarker([txLat, txLon], { radius: 6, color: '#ffffff', weight: 2, fillColor: '#ff2222', fillOpacity: 1 }).addTo(map).bindPopup('Transmitter');
+
   var rfOverlay = null;
+  var processedUrls = {};
+  var activeOv = overlayList[0];
   var opacitySlider = document.getElementById('lr-opacity');
   var opacityVal = document.getElementById('lr-opacity-val');
-  function addOverlay(url) {
-    rfOverlay = L.imageOverlay(url, bounds, { opacity: parseInt(opacitySlider.value, 10) / 100 }).addTo(map);
+  var ovSelect = document.getElementById('lr-overlay-select');
+
+  function updateLegendVisibility(ckType) {
+    var dcfDiv = document.getElementById('lr-ck-dcf');
+    var lcfDiv = document.getElementById('lr-ck-lcf');
+    if (dcfDiv) dcfDiv.style.display = (ckType === 'lcf' && lcfDiv) ? 'none' : 'block';
+    if (lcfDiv) lcfDiv.style.display = (ckType === 'lcf') ? 'block' : 'none';
   }
-  if (app.dataset.transparent === '1') {
-    addOverlay(app.dataset.overlay);
-  } else {
+
+  function applyOverlayUrl(url) {
+    var op = parseInt(opacitySlider.value, 10) / 100;
+    if (rfOverlay) {
+      rfOverlay.setUrl(url);
+      rfOverlay.setOpacity(op);
+    } else {
+      rfOverlay = L.imageOverlay(url, bounds, { opacity: op }).addTo(map);
+    }
+  }
+
+  function loadOverlay(ov) {
+    activeOv = ov;
+    updateLegendVisibility(ov.ck);
+    if (ov.trans) {
+      applyOverlayUrl(ov.url);
+      return;
+    }
+    if (processedUrls[ov.key]) {
+      applyOverlayUrl(processedUrls[ov.key]);
+      return;
+    }
     var rawImg = new Image();
     rawImg.onload = function() {
       var c = document.createElement('canvas');
@@ -1113,9 +1252,20 @@ MAP_HTML2
         if (d[i] >= 245 && d[i + 1] >= 245 && d[i + 2] >= 245) d[i + 3] = 0;
       }
       cx.putImageData(imgData, 0, 0);
-      addOverlay(c.toDataURL('image/png'));
+      processedUrls[ov.key] = c.toDataURL('image/png');
+      if (activeOv.key === ov.key) {
+        applyOverlayUrl(processedUrls[ov.key]);
+      }
     };
-    rawImg.src = app.dataset.overlay;
+    rawImg.src = ov.url;
+  }
+
+  loadOverlay(activeOv);
+  if (ovSelect) {
+    ovSelect.addEventListener('change', function() {
+      var ov = overlaysMap[this.value];
+      if (ov) loadOverlay(ov);
+    });
   }
   opacitySlider.addEventListener('input', function() {
     opacityVal.textContent = this.value + '%';
@@ -1141,8 +1291,8 @@ MAP_HTML2
       var mapEl = document.getElementById('lrloss-map');
       var w = mapEl.clientWidth, h = mapEl.clientHeight;
       var ckChk = document.getElementById('lr-shot-ck');
-      var dcfRaw = app.dataset.dcf || '';
-      var levels = dcfRaw ? dcfRaw.split(',').map(function(item) {
+      var paletteRaw = (activeOv && activeOv.ck === 'lcf') ? (app.dataset.lcf || '') : (app.dataset.dcf || '');
+      var levels = paletteRaw ? paletteRaw.split(',').map(function(item) {
         var p = item.split('|');
         return { label: p[0], bg: p[1], fg: p[2] };
       }) : [];
@@ -1222,14 +1372,15 @@ MAP_HTML2
       ctx.fillRect(0, h + barH, w, footerH);
       ctx.fillStyle = '#ffffff';
       ctx.font = '12px Helvetica, Arial, sans-serif';
-      ctx.fillText(app.dataset.meta, 10, h + barH + 17);
+      var footerTxt = app.dataset.meta + (activeOv ? (' | ' + activeOv.label) : '');
+      ctx.fillText(footerTxt, 10, h + barH + 17);
       var statusEl = document.getElementById('shot-status');
       try {
         var jpegUrl = canvas.toDataURL('image/jpeg', 0.92);
         document.getElementById('shot-preview').src = jpegUrl;
         var dl = document.getElementById('shot-download');
         dl.href = jpegUrl;
-        dl.download = 'LRLoss-topo-' + app.dataset.lat + '_' + app.dataset.lon + '.jpg';
+        dl.download = 'LRLoss-' + (activeOv ? activeOv.key : 'topo') + '-' + app.dataset.lat + '_' + app.dataset.lon + '.jpg';
         statusEl.textContent = 'Captured ' + w + 'x' + (h + barH + footerH) + ' JPEG.';
       } catch (err) {
         statusEl.textContent = 'Unable to export JPEG (CORS blocked by active tile server): ' + err.message;
