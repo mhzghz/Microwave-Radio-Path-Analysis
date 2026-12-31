@@ -1,4 +1,5 @@
 #!/usr/bin/env perl
+
 use strict;
 use warnings;
 use Getopt::Long qw(GetOptions);
@@ -430,7 +431,7 @@ my $html = <<'END_HTML';
     var lam = 0.299792458 / LINK.freqGhz;
     var maxR1 = 0.5 * Math.sqrt(lam * LINK.distM);
     metaEl.innerHTML =
-      'Distance: <b>' + (LINK.distM / 1000).toFixed(2) + ' km (' + (LINK.distM * 0.000621371).toFixed(2) + ' mi)</b><br/>'
+	  'Distance: <b>' + (LINK.distM * 0.000621371).toFixed(2) + ' mi (' + (LINK.distM / 1000).toFixed(2) + ' km)</b><br/>'
       + 'Freq: <b>' + LINK.freqGhz.toFixed(2) + ' GHz</b> | Max F1 Radius: <b>' + fmtH(maxR1, 1) + '</b> | K=' + LINK.kFactor.toFixed(2) + '<br/>'
       + escHtml(LINK.name1) + ': ' + fmtH(LINK.g1, 0) + '+' + fmtH(LINK.h1, 0) + ' | '
       + escHtml(LINK.name2) + ': ' + fmtH(LINK.g2, 0) + '+' + fmtH(LINK.h2, 0) + ' | '

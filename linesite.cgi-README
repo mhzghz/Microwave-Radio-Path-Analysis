@@ -1,0 +1,160 @@
+# GBPPR RF Path Analysis CGI Suite (`longley.cgi` & `linesite.cgi`)
+
+Web-based Longley-Rice (ITM) path-loss analysis and multi-site Line-of-Sight (LOS) terrain plotting tools powered by **SPLAT!**, **GDAL**, **USGS 3DEP LiDAR**, and **Leaflet**.
+
+---
+
+## Scripts Overview
+
+* **`longley.cgi`** — Single-site Longley-Rice (ITM) path-loss analysis (`LRLoss1.png`, `LRLoss2.png`, `LRLoss.pdf`, `LRLoss.kml`), horizontal `tx.dcf` signal-level legend, interactive topo map, and JPEG export.
+* **`linesite.cgi`** *(called by `linesite.main.cgi`)* — Multi-site (1–4 transmitter sites) Line-of-Sight coverage analysis with tiered USGS 3DEP LiDAR + SPLAT! SDF plotting, site-to-site distance/bearing calculations, interactive topo map, and JPEG export.
+
+---
+
+## Key Features
+
+### 1. Security & Input Hardening
+* Strict Perl enforcement (`use strict; use warnings;`) and standard `CGI` parameter parsing with `POST_MAX = 100 KB` and file uploads disabled.
+* Strict numeric validation (`parse_float`), DMS coordinate bounds checks, 100-mile maximum separation limit between active TX sites (`linesite.cgi`), and hash allowlists for all parameters (including all 50 U.S. states + DC).
+* HTML escaping (`html_escape`) on all user, geocoder, and metadata outputs.
+* Isolated, unpredictable per-job working directories (`tmp/MM-DD/XXXXXXXXXX`) via `File::Temp::tempdir()`.
+* Shell-free subprocess execution (`fork()` + `exec()`).
+* Timeout-guarded `Geo::Coder::OSM` reverse geocoding with a compliant `User-Agent`.
+
+### 2. Async Progress Spinner (Apache `mod_deflate` Safe)
+* On form submission, both CGIs validate inputs and double-fork a detached background worker (`POSIX::setsid()`), returning the progress page immediately so Apache gzip compression (`mod_deflate`) cannot stall the UI.
+* The browser polls `?poll=MM-DD/XXXXXXXXXX` every second for live stage status and elapsed time, then redirects to `?view=MM-DD/XXXXXXXXXX` when complete.
+
+### 3. Tiered Terrain & LiDAR Pipeline (`linesite.cgi`)
+For U.S. sites (when GDAL tools are installed), `linesite.cgi` automatically selects the best elevation source based on the requested coverage radius:
+
+| Coverage Radius | Terrain Source | Notes |
+| :--- | :--- | :--- |
+| **`<= 5 miles`** | **USGS 3DEP 2 m LiDAR DSM** (`3dep-lidar-dsm` COGs via Planetary Computer `/vsicurl/`) over **USGS `3DEPElevation` DTM** | Includes buildings and tree canopies where pre-2022 DSM flights exist; seamlessly falls back to `3DEPElevation` bare-earth LiDAR DTM for newer flights. |
+| **`> 5 miles`** *(Hybrid)* | **SPLAT! SDF** (outer `5..R mi`) + **5-mile 3DEP LiDAR** (inner `0..5 mi` around each site) | Punches 5-mile circular cutouts out of the SPLAT! overlay and layers high-res 5-mile LiDAR patches inside each site's circle. |
+| **Non-U.S. or fallback** | **SPLAT! SDF** (`3 arc-second` Standard or `1 arc-second` HD) | Automatic fallback if online elevation services are unreachable. |
+
+* **Open-water void filling:** Uses `gdal_fillnodata` / `gdal_fillnodata.py` to interpolate shoreline elevations across `NoData` lake/coastal pixels (e.g., Great Lakes) before running `gdal_viewshed`.
+* **True ground meters:** LiDAR viewsheds are computed in the site's local **UTM zone** (`EPSG:326xx` / `327xx`) with GDAL curvature coefficient `cc = 1 / k`, then warped to Web Mercator (`EPSG:3857`) for exact map tile alignment.
+
+### 4. Interactive Topographical Map & JPEG Screenshot Tab
+* **Base Layers (CORS-enabled):**
+  * **USGS US Topo** *(default for U.S. sites)*
+  * **USGS Imagery + Labels** (`USGSImageryOnly` + Esri Transportation & Place Labels)
+  * **Esri World Imagery**
+  * **Esri World Topo** *(default for non-U.S. sites)*
+  * **OpenStreetMap**
+* **Map Controls & Tools:**
+  * RF/LiDAR overlay opacity slider (`0%–100%`)
+  * Horizontal color key (parsed from `tx.dcf` in `longley.cgi`; matched to 1–4 active sites in `linesite.cgi`)
+  * **Show Site Labels** toggle (permanent red-bordered callout tags)
+  * **Per-Site Range Rings** toggles (`R/4`, `R/2`, `3R/4`, `R` per active site, color-coded)
+  * **Show Site Links** toggle (off by default; dashed lines between active sites)
+  * **Click-to-Measure:** Click anywhere on the map for coordinates plus great-circle distance (`mi` / `km`) and true bearing (`°`) from every active TX site
+  * Imperial + metric scale bar and **Site-to-Site Path Summary** table (for 2–4 sites)
+* **Screenshot (JPEG) Tab:** Composites the visible base tiles, overlays, rings/links/labels, horizontal color key, and parameter footer onto an HTML5 `<canvas>` and provides a one-click `.jpg` download.
+
+---
+
+## Server Requirements & Installation (Debian / Ubuntu / Kali Linux)
+
+### 1. System Packages
+```bash
+sudo apt update
+sudo apt install -y \
+  apache2 \
+  gdal-bin \
+  python3-gdal \
+  imagemagick \
+  htmldoc \
+  libcgi-pm-perl \
+  libwww-perl \
+  liblwp-protocol-https-perl \
+  libjson-pp-perl \
+  curl
+```
+
+Install `Geo::Coder::OSM`:
+```bash
+sudo cpan Geo::Coder::OSM
+```
+
+Verify GDAL and ImageMagick:
+```bash
+gdal_viewshed --version     # GDAL 3.x required (tested with 3.13.4)
+which gdal_fillnodata gdal_fillnodata.py convert
+```
+
+### 2. SPLAT! Binary & Terrain Data
+* **SPLAT! binary:** `/usr/local/bin/splat` (customized build supporting `-png`, `-kml`, `-ngs`, `-hd -sdelim _`, and HTML site reports).
+* **Standard SRTM3 data + US state overlays:** `/usr/splat/sdf/` (`*.sdf`, `XX.dat`, `XX.co.dat`).
+* **HD SRTM1 data (optional):** `/usr/splat/sdf-hd/` (`LAT1_LAT2_LON1_LON2-hd.sdf`).
+
+### 3. Deploy the CGI Scripts
+Place `longley.cgi`, `linesite.cgi`, `linesite.main.cgi` (and any companion `.cgi` forms) in `/usr/lib/cgi-bin/`:
+```bash
+sudo chmod 755 /usr/lib/cgi-bin/longley.cgi /usr/lib/cgi-bin/linesite.cgi /usr/lib/cgi-bin/linesite.main.cgi
+perl -c /usr/lib/cgi-bin/longley.cgi
+perl -c /usr/lib/cgi-bin/linesite.cgi
+```
+
+Create the working directory owned by Apache (`www-data`):
+```bash
+sudo mkdir -p /usr/lib/cgi-bin/tmp
+sudo chown www-data:www-data /usr/lib/cgi-bin/tmp
+sudo chmod 755 /usr/lib/cgi-bin/tmp
+```
+
+### 4. Apache2 Configuration
+Enable Apache's CGI daemon:
+```bash
+sudo a2enmod cgid
+```
+
+Because `ScriptAlias /cgi-bin/ /usr/lib/cgi-bin/` tells Apache to **execute** files inside `/usr/lib/cgi-bin/`, configure Apache to serve static output files (`.png`, `.pdf`, `.kml`, `.jpg`) from `/usr/lib/cgi-bin/tmp/` instead of executing them.
+
+Add this inside your Apache site config (e.g., `/etc/apache2/sites-available/000-default.conf` or `/etc/apache2/conf-available/serve-cgi-bin.conf`, **before** or nested under `/cgi-bin/`):
+```apache
+Alias /cgi-bin/tmp/ /usr/lib/cgi-bin/tmp/
+<Directory "/usr/lib/cgi-bin/tmp">
+    Options -ExecCGI -Indexes
+    SetHandler default-handler
+    AllowOverride None
+    Require all granted
+</Directory>
+```
+
+Reload Apache:
+```bash
+sudo apache2ctl configtest
+sudo systemctl restart apache2
+```
+
+### 5. Network / Firewall Access
+* **Server outbound HTTPS (TCP 443):**
+  * `nominatim.openstreetmap.org` (reverse geocoding)
+  * `elevation.nationalmap.gov` (USGS 3DEP bare-earth elevation)
+  * `planetarycomputer.microsoft.com` & `*.blob.core.windows.net` (USGS 3DEP 2 m LiDAR DSM COGs)
+* **Client browser outbound HTTPS:**
+  * `unpkg.com` (Leaflet 1.9.4 CSS/JS — can be downloaded and served locally if preferred)
+  * `basemap.nationalmap.gov`, `server.arcgisonline.com`, `tile.openstreetmap.org` (map tiles)
+
+---
+
+## Maintenance & Troubleshooting
+
+### Automatic Cleanup of Old Jobs
+Each run stores its plots and HTML in `/usr/lib/cgi-bin/tmp/MM-DD/XXXXXXXXXX/`. Add a root or `www-data` cron job (`sudo crontab -e`) to purge jobs older than 48 hours:
+```cron
+0 3 * * * find /usr/lib/cgi-bin/tmp -mindepth 2 -maxdepth 2 -mtime +2 -exec rm -rf {} + && find /usr/lib/cgi-bin/tmp -mindepth 1 -maxdepth 1 -type d -empty -delete
+```
+
+### Quick Diagnostics
+* **Syntax check:** `perl -c /usr/lib/cgi-bin/linesite.cgi`
+* **Job errors:** Check `/usr/lib/cgi-bin/tmp/MM-DD/<job_id>/error.txt` and `/var/log/apache2/error.log`.
+* **Test USGS 3DEP connectivity from server:**
+  ```bash
+  curl -I --max-time 10 "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer?f=json"
+  ```
+* **Notice: `2m LiDAR DSM unavailable (no DSM tiles cover area)`:** Normal for regions whose LiDAR flights are post-2021 and not yet in Planetary Computer's `3dep-lidar-dsm` COG catalog; the script automatically falls back to USGS `3DEPElevation` bare-earth LiDAR DTM.
+* **Notice: `Site Two is X mi from Site One (outside the Y mi SPLAT! map radius)`:** SPLAT! always centers its `-R` coverage box on **Site One**. Increase Coverage Radius above the site separation distance to include all sites in the outer SPLAT! plot.

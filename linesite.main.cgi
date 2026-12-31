@@ -3,7 +3,7 @@
 ## --> Line-of-Sight Path Analysis, linesite.super.main.cgi
 ## --> Green Bay Professional Packet Radio, www.gbppr.net
 
-## This file Copyright 2003 <gbppr@gbppr.net> under the GPL
+## This file Copyright 2003-2026 <gbppr@gbppr.net> under the GPL
 ## NO WARRANTY. Please send bug reports / patches / reports.
 
 # Setup
@@ -27,6 +27,42 @@ print <<EOF;
 <html>
 <head>
 <title>Line-of-Sight Path Analysis</title>
+<script>
+function checkSiteSpread() {
+  var f = document.forms[0];
+  var sites = [];
+  for (var i = 1; i <= 4; i++) {
+    var ld = f['LAT' + i + '_D'].value.trim();
+    var lm = f['LAT' + i + '_M'].value.trim();
+    var ls = f['LAT' + i + '_S'].value.trim();
+    var nd = f['LON' + i + '_D'].value.trim();
+    var nm = f['LON' + i + '_M'].value.trim();
+    var ns = f['LON' + i + '_S'].value.trim();
+    if (!ld && !lm && !ls && !nd && !nm && !ns) continue;
+    var lat = (parseFloat(ld || 0) + parseFloat(lm || 0) / 60 + parseFloat(ls || 0) / 3600);
+    var lon = (parseFloat(nd || 0) + parseFloat(nm || 0) / 60 + parseFloat(ns || 0) / 3600);
+    if (i > 1 && lat === 0 && lon === 0) continue;
+    if (f['LAT' + i + '_val'].value === 'South') lat = -lat;
+    if (f['LON' + i + '_val'].value === 'West')  lon = -lon;
+    sites.push({ name: 'Site ' + i, lat: lat, lon: lon });
+  }
+  var rad = Math.PI / 180;
+  for (var a = 0; a < sites.length - 1; a++) {
+    for (var b = a + 1; b < sites.length; b++) {
+      var p1 = sites[a].lat * rad, p2 = sites[b].lat * rad;
+      var dp = (sites[b].lat - sites[a].lat) * rad;
+      var dl = (sites[b].lon - sites[a].lon) * rad;
+      var h = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
+      var mi = 3958.7613 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+      if (mi >= 100) {
+        alert(sites[a].name + ' and ' + sites[b].name + ' are ' + mi.toFixed(1) + ' miles apart. Maximum allowed separation is 100 miles.');
+        return false;
+      }
+    }
+  }
+  return true;
+}
+</script>
 </head>
 <body bgcolor="#D3D3D3" text="#000000" link="blue">
 <font face="Helvetica">
@@ -49,7 +85,7 @@ print <<EOF;
 <p><a href="../pics/example/LOSMap.png"><img src="$pic" height="480" width="640" border="0" alt="line-of-sight"></a></p>
 </center>
 
-<form action="$form" method="post">
+<form action="$form" method="post" onsubmit="return checkSiteSpread();">
 
 <br>
 <center>
@@ -137,7 +173,7 @@ print <<EOF;
 <center>
 <table border="2" cellpadding="6">
 <tr>
-<td colspan="10" bgcolor="#9370DB " align="center"><font size="4"><b>Transmitter Site Three</b></font></td>
+<td colspan="10" bgcolor="#9370DB" align="center"><font size="4"><b>Transmitter Site Three</b></font></td>
 </tr>
 </table>
 </center>
@@ -281,13 +317,13 @@ print <<EOF;
 <option>WV</option>
 <option selected>WI</option>
 <option>WY</option>
-<option>NONE</option>
+<option>DC</option>
 </select>&nbsp;&nbsp;(NONE for non-U.S.)</td>
 </tr>
 
 <tr>
 <td align="right"><b>Receiver Antenna Height (AGL)&nbsp;&nbsp;</b></td>
-<td align="left"><input type="text" name="rx_ant_ht" size="4" value="3">
+<td align="left"><input type="text" name="rx_ant_ht" size="4" value="6">
 <select name="rx_ant_ht_val">
 <option selected>feet</option>
 <option>meters</option>
@@ -347,15 +383,15 @@ print <<EOF;
 <li>Plotting done using <a href="http://www.gbppr.net/splat">SPLAT!</a> by <a href="http://www.qsl.net/kd2bd">John A. Magliacane</a> (KD2BD)</li>
 
 <li><a href="https://en.wikipedia.org/wiki/Line-of-sight_propagation#Atmospheric_refraction">K-Factor</a> of <font color="maroon"><tt>1.0</tt></font> is the true Earth radius and <font color="maroon"><tt>Infinity</tt></font> is a flat Earth.&nbsp;&nbsp;Radio waves tend to "travel farther" than optical waves due to atmospheric refraction.&nbsp;&nbsp;A K-Factor less than 1.0 means the RF path bends <i>upwards</i> into the atmosphere, while a K-Factor greater than 1.0 mean it bends downward.&nbsp;&nbsp;A K-Factor of <font color="maroon"><tt>4/3</tt></font> (1.333) is often used as a compromise.</li>
-
+<li>100-mile maximum separation between sites and automatic USGS 3DEP LiDAR modes (<= 5 mi 2 m DSM, 5–20 mi bare-earth DTM).</li>
 <li>Press <b><tt>Submit</tt></b> to see an example.&nbsp;&nbsp;<font color="red">Only press <b><tt>Submit</tt></b> once!</font>&nbsp;&nbsp;It will take awhile for the plotting to complete.</li>
 </ul>
 
 <p><b>Other Analysis Programs</b></p>
 
 <ul>
-<li><a href="path.main.cgi">Microwave Radio Path Analysis</a></li>
-<li><a href="longley.main.cgi">Longley-Rice Path Loss Analysis</a></li>
+<li><a href="http://gbppr.ddns.net/path.main.cgi"><b>Microwave Radio Path Analysis</b></a></li>
+<li><a href="http://gbppr.ddns.net/longley.main.cgi"><b>Longley-Rice Path Loss Analysis</b></a></li>
 </ul>
 </blockquote>
 
