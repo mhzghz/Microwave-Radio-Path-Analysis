@@ -34,7 +34,7 @@ Web-based **Longley-Rice (ITM)** path-loss analysis and **Multi-Site Line-of-Sig
 
 ### `linesite.cgi` Parameters (`linesite.main.cgi`)
 * **Up to 4 TX Sites:** `LAT1..4_*`, `LON1..4_*`, `tx1..4_ant_ht`, `tx1..4_ant_ht_val`. Site 1 is required; Sites 2–4 are optional (blank or all-zero entries are skipped). Any two active sites `>= 100` miles apart are rejected before processing.
-* **Receiver & Path Settings:** `rx_ant_ht` / `rx_ant_ht_val` (default `3 ft`), `k` (default `4/3`), `coverage` / `coverage_val` (max `100 mi`, default `20 mi`), `quality` (`Low / Fast` or `High / Slow`), `geo` (fallback state).
+* **Receiver & Path Settings:** `rx_ant_ht` / `rx_ant_ht_val` (default `6 ft`), `k` (default `4/3`), `coverage` / `coverage_val` (max `100 mi`, default `20 mi`), `quality` (`Low / Fast` or `High / Slow`), `geo` (fallback state).
 
 ### Internal Async Endpoints
 Both `longley.cgi` and `linesite.cgi` support:
