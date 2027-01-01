@@ -3,7 +3,7 @@
 ## --> Longley-Rice Path Loss Analysis, longley.cgi
 ## --> Green Bay Professional Packet Radio, www.gbppr.net
 
-## This file Copyright 2004-2026 <contact@gbppr.net> under the GPL.
+## This file Copyright 2003-2027 <contact@gbppr.net> under the GPL.
 ## NO WARRANTY.  Please send bug reports / patches.
 
 # Setup
@@ -120,7 +120,7 @@ sub run_splat_parallel {
       open(STDOUT, ">", "/dev/null");
       open(STDERR, ">", "/dev/null");
       exec { $splat } $splat, @args;
-      POSIX::_exit(127);
+      exit 127;
     }
     $pids{$pid} = $j;
   }
@@ -191,9 +191,52 @@ sub parse_splat_palette {
   return ($table_html, $data_str);
 }
 
+sub png_dimensions {
+  my ($file) = @_;
+  open(my $fh, "<:raw", $file) or return undef;
+  read($fh, my $hdr, 24);
+  close($fh);
+  return undef unless defined $hdr && length($hdr) == 24;
+  return undef unless substr($hdr, 0, 8) eq "\x89PNG\r\n\x1a\n";
+  return unpack("NN", substr($hdr, 16, 8));
+}
+
+sub crop_static_png {
+  my ($file, $kw, $ks, $ke, $kn, $cw, $cs, $ce, $cn, $gdal_translate, $magick) = @_;
+  return unless -f $file && defined $kn && defined $ks && defined $ke && defined $kw && ($ke > $kw) && ($kn > $ks);
+  my ($w, $h) = png_dimensions($file);
+  return unless defined $w && $w > 0 && $h > 0;
+  my $xoff = int((($cw - $kw) / ($ke - $kw)) * $w + 0.5);
+  my $xend = int((($ce - $kw) / ($ke - $kw)) * $w + 0.5);
+  my $yoff = int((($kn - $cn) / ($kn - $ks)) * $h + 0.5);
+  my $yend = int((($kn - $cs) / ($kn - $ks)) * $h + 0.5);
+  $xoff = 0  if $xoff < 0;
+  $yoff = 0  if $yoff < 0;
+  $xend = $w if $xend > $w;
+  $yend = $h if $yend > $h;
+  my $xs = $xend - $xoff;
+  my $ys = $yend - $yoff;
+  return if $xs < 50 || $ys < 50 || ($xs >= $w - 2 && $ys >= $h - 2);
+  my $tmp = "${file}.crop.png";
+  my $rc  = -1;
+  if ($gdal_translate) {
+    $rc = run_quiet($gdal_translate, "-of", "PNG", "-srcwin", $xoff, $yoff, $xs, $ys, $file, $tmp);
+  }
+  elsif ($magick) {
+    $rc = run_quiet($magick, $file, "-crop", "${xs}x${ys}+${xoff}+${yoff}", "+repage", $tmp);
+  }
+  if ($rc == 0 && -f $tmp) {
+    move($tmp, $file);
+    unlink "${file}.aux.xml";
+  }
+  else {
+    unlink $tmp;
+  }
+}
+
 sub prep_overlay_png {
-  my ($raw_png, $out_prefix, $w, $s, $e, $n, $gdal_translate, $gdalwarp, $magick) = @_;
-  return ('', 0) unless -f $raw_png && defined $n && defined $s && defined $e && defined $w;
+  my ($raw_png, $out_prefix, $kw, $ks, $ke, $kn, $cw, $cs, $ce, $cn, $gdal_translate, $gdalwarp, $magick) = @_;
+  return ('', 0) unless -f $raw_png && defined $kn && defined $ks && defined $ke && defined $kw;
   my $src_png = $raw_png;
 
   if ($gdal_translate && $gdalwarp) {
@@ -202,14 +245,14 @@ sub prep_overlay_png {
     my $p3857 = "${out_prefix}-3857.png";
     my $rc1 = run_quiet(
       $gdal_translate, "-of", "GTiff",
-      "-a_srs", "EPSG:4326", "-a_ullr", $w, $n, $e, $s,
+      "-a_srs", "EPSG:4326", "-a_ullr", $kw, $kn, $ke, $ks,
       $raw_png, $t4326
     );
     if ($rc1 == 0 && -f $t4326) {
       my $rc2 = run_quiet(
         $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS",
         "-t_srs", "EPSG:3857", "-r", "near",
-        "-te_srs", "EPSG:4326", "-te", $w, $s, $e, $n,
+        "-te_srs", "EPSG:4326", "-te", $cw, $cs, $ce, $cn,
         "-overwrite", $t4326, $t3857
       );
       if ($rc2 == 0 && -f $t3857) {
@@ -220,6 +263,9 @@ sub prep_overlay_png {
       }
     }
     unlink $t4326, $t3857;
+  }
+  elsif ($magick) {
+    crop_static_png($raw_png, $kw, $ks, $ke, $kn, $cw, $cs, $ce, $cn, undef, $magick);
   }
 
   if ($magick) {
@@ -469,7 +515,7 @@ if ($pid1 > 0) {
         }
         if (data.done) {
           clearInterval(timer);
-          statusEl.textContent = 'Analysis complete! Loading results...';
+          statusEl.textContent = 'Analysis Complete! Loading Results...';
           window.location.replace('/cgi-bin/longley.cgi?view=' + encodeURIComponent(jobId));
           return;
         }
@@ -735,7 +781,7 @@ eval {
   my $si = $PERCENT_MAP{$sit};
   my $ti = $PERCENT_MAP{$time};
 
-  write_status("Looking up transmitter location...");
+  write_status("Looking Up Transmitter Location...");
   my ($state, $country, $city) = ('', 'N/A', 'N/A');
   eval {
     my $geocoder = Geo::Coder::OSM->new();
@@ -885,14 +931,37 @@ eval {
     ($kml_west)  = $kml =~ m{<west>\s*([-+]?\d+(?:\.\d+)?)\s*</west>}i;
   }
 
-  write_status("Preparing Map Overlay Images...");
+  write_status("Cropping & Preparing Map Overlay Images...");
   my $gdal_translate = find_bin('gdal_translate');
   my $gdalwarp       = find_bin('gdalwarp');
   my $magick         = find_bin('convert', 'magick');
 
-  my ($ov1_file, $ov1_trans)       = prep_overlay_png("LRLoss1-ngs.png",     "LRLoss1",     $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
-  my ($ov2_file, $ov2_trans)       = prep_overlay_png("LRLoss2-ngs.png",     "LRLoss2",     $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
-  my ($ov_std_file, $ov_std_trans) = prep_overlay_png("LRLoss1-std-ngs.png", "LRLoss1-std", $kml_west, $kml_south, $kml_east, $kml_north, $gdal_translate, $gdalwarp, $magick);
+  my ($cw, $cs, $ce, $cn) = ($kml_west, $kml_south, $kml_east, $kml_north);
+  if (defined $kml_north && defined $kml_south && defined $kml_east && defined $kml_west) {
+    my $pad_km  = ($cov_km + 0) * 1.05;
+    my $dlat    = $pad_km / 111.132;
+    my $cos_lat = cos(deg2rad($LAT1 + 0));
+    $cos_lat    = 0.1 if $cos_lat < 0.1;
+    my $dlon    = $pad_km / (111.320 * $cos_lat);
+    $cw = $LON1_geo - $dlon; $cw = $kml_west  if $cw < $kml_west;
+    $ce = $LON1_geo + $dlon; $ce = $kml_east  if $ce > $kml_east;
+    $cs = $LAT1     - $dlat; $cs = $kml_south if $cs < $kml_south;
+    $cn = $LAT1     + $dlat; $cn = $kml_north if $cn > $kml_north;
+  }
+
+  my ($ov1_file, $ov1_trans)       = prep_overlay_png("LRLoss1-ngs.png",     "LRLoss1",     $kml_west, $kml_south, $kml_east, $kml_north, $cw, $cs, $ce, $cn, $gdal_translate, $gdalwarp, $magick);
+  my ($ov2_file, $ov2_trans)       = prep_overlay_png("LRLoss2-ngs.png",     "LRLoss2",     $kml_west, $kml_south, $kml_east, $kml_north, $cw, $cs, $ce, $cn, $gdal_translate, $gdalwarp, $magick);
+  my ($ov_std_file, $ov_std_trans) = prep_overlay_png("LRLoss1-std-ngs.png", "LRLoss1-std", $kml_west, $kml_south, $kml_east, $kml_north, $cw, $cs, $ce, $cn, $gdal_translate, $gdalwarp, $magick);
+
+  my $did_crop = 0;
+  if ($gdal_translate || $magick) {
+    crop_static_png("LRLoss1.png", $kml_west, $kml_south, $kml_east, $kml_north, $cw, $cs, $ce, $cn, $gdal_translate, $magick);
+    crop_static_png("LRLoss2.png", $kml_west, $kml_south, $kml_east, $kml_north, $cw, $cs, $ce, $cn, $gdal_translate, $magick);
+    if ((($gdal_translate && $gdalwarp) || $magick) && defined $cn) {
+      ($kml_west, $kml_south, $kml_east, $kml_north) = (sprintf("%.6f", $cw), sprintf("%.6f", $cs), sprintf("%.6f", $ce), sprintf("%.6f", $cn));
+      $did_crop = 1;
+    }
+  }
 
   ## Parse tx.dcf (dBm) and tx.lcf (Path Loss dB) color keys
   #
@@ -905,6 +974,37 @@ eval {
     local $/ = undef;
     $site_report = <$rep_fh>;
     close($rep_fh);
+  }
+
+  ## Parse HAAT & 8-azimuth average terrain from Transmitter-site_report.txt
+  #
+  my ($ant_amsl_ft) = $site_report =~ m{Antenna\s+Height\s*:\s*(?:<[^>]+>|\s)*[-+]?\d+(?:\.\d+)?(?:<[^>]+>|\s)*feet\s+AGL\s*/\s*(?:<[^>]+>|\s)*([-+]?\d+(?:\.\d+)?)\s*(?:<[^>]+>|\s)*feet\s+AMSL}is;
+  my ($haat_ft)     = $site_report =~ m{Antenna\s+Height\s+Above\s+Average\s+Terrain\s*:\s*(?:<[^>]+>|\s)*([-+]?\d+(?:\.\d+)?)\s*(?:<[^>]+>|\s)*feet\s*\(HAAT\)}is;
+  my @haat_radials;
+  while ($site_report =~ m{Average\s+Terrain\s+at(?:<[^>]+>|\s)*(\d+)\s*(?:&deg;|°)?(?:<[^>]+>|\s)*Azimuth\s*:(?:<[^>]+>|\s)*([-+]?\d+(?:\.\d+)?)\s*(?:<[^>]+>|\s)*feet\s+AMSL}gis) {
+    push @haat_radials, { az => $1 + 0, terr_ft => $2 + 0 };
+  }
+  my $haat_data_str = '';
+  my $haat_table_html = '';
+  if (defined $ant_amsl_ft && @haat_radials) {
+    @haat_radials = sort { $a->{az} <=> $b->{az} } @haat_radials;
+    $haat_data_str = join(',', map {
+      my $r_haat = sprintf("%.1f", $ant_amsl_ft - $_->{terr_ft});
+      "$_->{az}|$_->{terr_ft}|$r_haat";
+    } @haat_radials);
+
+    $haat_table_html  = "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse; background:#fff; font-family:Helvetica,Arial,sans-serif; font-size:12px;\">\n";
+    $haat_table_html .= "<tr bgcolor=\"#b8b8b8\"><th>Azimuth</th><th>Avg Terrain (2&ndash;10 mi)</th><th>Radial HAAT</th></tr>\n";
+    for my $rad (@haat_radials) {
+      my $r_haat = $ant_amsl_ft - $rad->{terr_ft};
+      my $col    = ($r_haat > 50) ? "#007700" : (($r_haat >= 0) ? "#996600" : "#aa0000");
+      my $sign   = ($r_haat > 0) ? "+" : "";
+      $haat_table_html .= sprintf(
+        "<tr><td align=\"center\"><b>%d&deg;</b></td><td align=\"right\">%.1f ft AMSL</td><td align=\"right\" style=\"color:%s;\"><b>%s%.1f ft</b></td></tr>\n",
+        $rad->{az}, $rad->{terr_ft}, $col, $sign, $r_haat
+      );
+    }
+    $haat_table_html .= "</table>\n";
   }
 
   my $summary_pre = sprintf(
@@ -977,20 +1077,20 @@ HTML_HEAD
   print {$html_fh} "</pre></td></tr></table>\n";
   if ($dcf_table_html) {
     print {$html_fh} "<br><center><b>Received Signal Power (dBm)</b>$dcf_table_html</center>\n";
-    print {$html_fh} "<center><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<center><img src=\"LRLoss1.png\" height=\"480\"></center>\n";
   }
   else {
-    print {$html_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"LRLoss1-ck.png\" height=\"480\"><img src=\"LRLoss1.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"LRLoss1-ck.png\" height=\"480\"><img src=\"LRLoss1.png\" height=\"480\"></center>\n";
   }
   if ($lcf_table_html) {
     print {$html_fh} "<br><center><b>Path Loss (dB)</b>$lcf_table_html</center>\n";
-    print {$html_fh} "<center><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<center><img src=\"LRLoss2.png\" height=\"480\"></center>\n";
   }
   elsif (-f "LRLoss2-ck.png") {
-    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2-ck.png\" height=\"480\"><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2-ck.png\" height=\"480\"><img src=\"LRLoss2.png\" height=\"480\"></center>\n";
   }
   else {
-    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2.png\" height=\"480\" width=\"640\"></center>\n";
+    print {$html_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"LRLoss2.png\" height=\"480\"></center>\n";
   }
   print {$html_fh} "</center></body></html>\n";
   close($html_fh) or die "Can't close index.html: $!\n";
@@ -1004,7 +1104,17 @@ HTML_HEAD
     "--linkstyle", "plain", "--left", "0.25in", "--footer", "..1",
     "--quiet", "--webpage", "-f", "LRLoss.pdf", "index.html"
   );
-  if (-f "LRLoss1.kml") {
+  if ($did_crop && $ov1_file ne '' && -f $ov1_file && open(my $okml_fh, ">", "LRLoss.kml")) {
+    print {$okml_fh} "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                   . "<kml xmlns=\"http://www.opengis.net/kml/2.2\">\n"
+                   . "<GroundOverlay><name>Longley-Rice Coverage</name>\n"
+                   . "<Icon><href>$ov1_file</href></Icon>\n"
+                   . "<LatLonBox><north>$kml_north</north><south>$kml_south</south>"
+                   . "<east>$kml_east</east><west>$kml_west</west></LatLonBox>\n"
+                   . "</GroundOverlay></kml>\n";
+    close($okml_fh);
+  }
+  elsif (-f "LRLoss1.kml") {
     move("LRLoss1.kml", "LRLoss.kml");
   }
 
@@ -1062,6 +1172,9 @@ HTML_HEAD
   #shot-preview { max-width: 100%; border: 1px solid #444; background: #fff; margin-top: 8px; }
   .lr-btn { background: #2c5aa0; color: #fff; border: none; padding: 7px 14px; border-radius: 4px; cursor: pointer; font-weight: bold; text-decoration: none; display: inline-block; font-family: Helvetica, Arial, sans-serif; font-size: 13px; }
   .lr-btn:hover { background: #1e4278; }
+  .haat-card { margin: 14px auto 4px auto; padding: 12px; background: #e6e6da; border: 1px solid #888; border-radius: 6px; font-family: Helvetica, Arial, sans-serif; }
+  .haat-flex { display: flex; flex-wrap: wrap; gap: 18px; justify-content: center; align-items: center; margin-top: 8px; }
+  .haat-radial-lbl { background: rgba(255,255,255,0.90); border: 1px solid #444; border-radius: 3px; font-family: Helvetica, Arial, sans-serif; font-size: 10px; font-weight: bold; padding: 1px 4px; white-space: nowrap; }
 </style>
 </head>
 <body bgcolor="#D3D3D3" text="#000000" link="blue">
@@ -1094,8 +1207,11 @@ WEB_HEAD
     print {$page_fh} qq{  data-lon="}          . html_escape($LON1_geo)     . qq{"\n};
     print {$page_fh} qq{  data-ck="$esc_ck"\n};
     print {$page_fh} qq{  data-meta="$esc_meta"\n};
-    print {$page_fh} qq{  data-dcf="}          . html_escape($dcf_data_str) . qq{"\n};
-    print {$page_fh} qq{  data-lcf="}          . html_escape($lcf_data_str) . qq{"\n};
+    print {$page_fh} qq{  data-dcf="}          . html_escape($dcf_data_str)       . qq{"\n};
+    print {$page_fh} qq{  data-lcf="}          . html_escape($lcf_data_str)       . qq{"\n};
+    print {$page_fh} qq{  data-haat="}         . html_escape($haat_ft // '')      . qq{"\n};
+    print {$page_fh} qq{  data-ant-amsl="}     . html_escape($ant_amsl_ft // '')  . qq{"\n};
+    print {$page_fh} qq{  data-haat-radials="} . html_escape($haat_data_str)      . qq{"\n};
     print {$page_fh} qq{  data-default-base="$def_base">\n};
     print {$page_fh} <<'MAP_HTML';
   <button type="button" class="lr-tab-btn active" data-tab="map" onclick="lrSwitchTab('map')">Interactive Topo Map</button>
@@ -1116,12 +1232,17 @@ MAP_HTML
       </select>
     </label>
     <label>Opacity: <input type="range" id="lr-opacity" min="0" max="100" value="65"> <span id="lr-opacity-val">65%</span></label>
-    <label><input type="checkbox" id="lr-shot-ck" checked> Include Color Key in Screenshot</label>
+MAP_HTML_MID
+    if ($haat_data_str ne '') {
+      print {$page_fh} "    <label><input type=\"checkbox\" id=\"lr-show-haat\"> Show HAAT Radials (2&ndash;10 mi)</label>\n";
+    }
+    print {$page_fh} <<'MAP_HTML_MID2';
+    <label><input type="checkbox" id="lr-shot-ck" checked> Color Key in JPEG</label>
     <button type="button" class="lr-btn" onclick="lrCaptureAndShow()">Save JPEG Screenshot</button>
   </div>
   <div id="lrloss-map"></div>
   <div style="margin-top:8px;">
-MAP_HTML_MID
+MAP_HTML_MID2
     if ($dcf_table_html) {
       print {$page_fh} "    <div id=\"lr-ck-dcf\">$dcf_table_html</div>\n";
     }
@@ -1134,6 +1255,26 @@ MAP_HTML_MID
     elsif (-f "LRLoss2-ck.png") {
       print {$page_fh} "    <div id=\"lr-ck-lcf\" style=\"display:none;\"><img src=\"$esc_dir/LRLoss2-ck.png\" height=\"180\" alt=\"Path Loss Color Key\"></div>\n";
     }
+    if ($haat_data_str ne '') {
+      my $esc_haat = html_escape($haat_ft // 'N/A');
+      my $esc_amsl = html_escape($ant_amsl_ft);
+      print {$page_fh} <<"HAAT_CARD";
+    <div class="haat-card">
+      <div style="font-size:14px; font-weight:bold;">
+        FCC Part 73.313(d) HAAT Polar Plot &mdash; Overall HAAT: <font color="blue">$esc_haat ft</font> &nbsp;|&nbsp; TX Antenna: <font color="blue">$esc_amsl ft AMSL</font>
+      </div>
+      <div class="haat-flex">
+        <div>
+          <canvas id="haat-polar-canvas" width="380" height="380" style="background:#fff; border:1px solid #999; border-radius:4px;"></canvas>
+          <div style="margin-top:6px;">
+            <a id="haat-png-dl" class="lr-btn" href="#" download="HAAT-polar.png" style="font-size:12px; padding:5px 10px;">Download HAAT Chart (PNG)</a>
+          </div>
+        </div>
+        <div>$haat_table_html</div>
+      </div>
+    </div>
+HAAT_CARD
+    }
     print {$page_fh} <<'MAP_HTML2';
   </div>
 </div>
@@ -1144,20 +1285,20 @@ MAP_HTML2
   my $esc_qual = html_escape($qual);
   if ($dcf_table_html) {
     print {$page_fh} "<br><center><b>Received Signal Power (dBm)</b>$dcf_table_html</center>\n";
-    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\"></a><br><b>$esc_qual</b></center>\n";
   }
   else {
-    print {$page_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"$esc_dir/LRLoss1-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+    print {$page_fh} "<br><center><b>Received Signal Power (dBm)</b><br><img src=\"$esc_dir/LRLoss1-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss1.png\"><img src=\"$esc_dir/LRLoss1.png\" height=\"480\"></a><br><b>$esc_qual</b></center>\n";
   }
   if ($lcf_table_html) {
     print {$page_fh} "<br><center><b>Path Loss (dB)</b>$lcf_table_html</center>\n";
-    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+    print {$page_fh} "<center><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\"></a><br><b>$esc_qual</b></center>\n";
   }
   elsif (-f "LRLoss2-ck.png") {
-    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"$esc_dir/LRLoss2-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><img src=\"$esc_dir/LRLoss2-ck.png\" height=\"480\"><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\"></a><br><b>$esc_qual</b></center>\n";
   }
   else {
-    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\" width=\"640\"></a><br><b>$esc_qual</b></center>\n";
+    print {$page_fh} "<br><center><b>Path Loss (dB)</b><br><a href=\"$esc_dir/LRLoss2.png\"><img src=\"$esc_dir/LRLoss2.png\" height=\"480\"></a><br><b>$esc_qual</b></center>\n";
   }
 
   if ($has_map_overlay) {
@@ -1187,6 +1328,15 @@ MAP_HTML2
   });
   if (overlayList.length === 0) return;
 
+  var antAmsl = parseFloat(app.dataset.antAmsl || '');
+  var haatOverall = app.dataset.haat || '';
+  var haatRadials = (app.dataset.haatRadials || '').split(',').filter(Boolean).map(function(item) {
+    var p = item.split('|');
+    var rHaat = parseFloat(p[2]);
+    var color = (rHaat > 50) ? '#00aa00' : ((rHaat >= 0) ? '#cc8800' : '#cc2222');
+    return { az: parseFloat(p[0]), terr: parseFloat(p[1]), rHaat: rHaat, color: color };
+  });
+
   var baseLayers = {
     "USGS US Topo": L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}', { maxZoom: 16, crossOrigin: 'anonymous', attribution: 'USGS The National Map' }),
     "USGS Imagery + Labels": L.layerGroup([
@@ -1203,7 +1353,182 @@ MAP_HTML2
   map.fitBounds(bounds);
   map.on('baselayerchange', function(e) { activeBase = e.layer; });
   L.control.layers(baseLayers, null, { collapsed: false }).addTo(map);
+  L.control.scale({ imperial: true, metric: true }).addTo(map);
   L.circleMarker([txLat, txLon], { radius: 6, color: '#ffffff', weight: 2, fillColor: '#ff2222', fillOpacity: 1 }).addTo(map).bindPopup('Transmitter');
+
+  function destPoint(latDeg, lonDeg, brgDeg, distKm) {
+    var R = 6371.0088;
+    var rad = Math.PI / 180;
+    var brg = brgDeg * rad;
+    var lat1 = latDeg * rad;
+    var lon1 = lonDeg * rad;
+    var dr = distKm / R;
+    var lat2 = Math.asin(Math.sin(lat1) * Math.cos(dr) + Math.cos(lat1) * Math.sin(dr) * Math.cos(brg));
+    var lon2 = lon1 + Math.atan2(Math.sin(brg) * Math.sin(dr) * Math.cos(lat1), Math.cos(dr) - Math.sin(lat1) * Math.sin(lat2));
+    return [lat2 / rad, lon2 / rad];
+  }
+
+  // HAAT 2-10 mi Leaflet layer group
+  var haatGroup = L.layerGroup();
+  var haatDrawItems = [];
+  if (haatRadials.length > 0 && !isNaN(antAmsl)) {
+    var r2Km  = 2 * 1.609344;
+    var r10Km = 10 * 1.609344;
+    L.circle([txLat, txLon], { radius: r2Km * 1000,  color: '#444444', weight: 1, dashArray: '4, 4', fill: false, interactive: false }).addTo(haatGroup);
+    L.circle([txLat, txLon], { radius: r10Km * 1000, color: '#444444', weight: 1.5, dashArray: '4, 4', fill: false, interactive: false }).addTo(haatGroup);
+    haatRadials.forEach(function(r) {
+      var p2  = destPoint(txLat, txLon, r.az, r2Km);
+      var p10 = destPoint(txLat, txLon, r.az, r10Km);
+      L.polyline([[txLat, txLon], p2], { color: '#777777', weight: 1, dashArray: '3, 3', interactive: false }).addTo(haatGroup);
+      var line = L.polyline([p2, p10], { color: r.color, weight: 3, opacity: 0.9 }).addTo(haatGroup);
+      var sign = (r.rHaat > 0) ? '+' : '';
+      var lblTxt = r.az + '&deg;: ' + sign + r.rHaat.toFixed(1) + "'";
+      line.bindPopup(
+        '<b>Azimuth ' + r.az + '&deg;</b><br>'
+        + 'Avg Terrain (2&ndash;10 mi): ' + r.terr.toFixed(1) + ' ft AMSL<br>'
+        + 'TX Antenna: ' + antAmsl.toFixed(1) + ' ft AMSL<br>'
+        + 'Directional HAAT: <b>' + sign + r.rHaat.toFixed(1) + ' ft</b>'
+      );
+      L.marker(p10, {
+        interactive: false,
+        icon: L.divIcon({
+          className: 'haat-radial-lbl',
+          html: '<span style="color:' + r.color + ';">' + lblTxt + '</span>',
+          iconSize: [74, 16],
+          iconAnchor: [37, 8]
+        })
+      }).addTo(haatGroup);
+      haatDrawItems.push({ az: r.az, p2: p2, p10: p10, color: r.color, lbl: r.az + '\u00B0: ' + sign + r.rHaat.toFixed(1) + "'" });
+    });
+  }
+
+  var showHaatChk = document.getElementById('lr-show-haat');
+  if (showHaatChk) {
+    showHaatChk.addEventListener('change', function() {
+      if (this.checked) haatGroup.addTo(map);
+      else map.removeLayer(haatGroup);
+    });
+  }
+
+  // Draw HAAT Polar Chart onto #haat-polar-canvas
+  (function drawHaatPolar() {
+    var pc = document.getElementById('haat-polar-canvas');
+    if (!pc || haatRadials.length === 0 || isNaN(antAmsl)) return;
+    var pctx = pc.getContext('2d');
+    var pw = pc.width, ph = pc.height;
+    var cx = pw / 2, cy = ph / 2;
+    var maxR = 132, minR = 24;
+
+    var vals = haatRadials.map(function(r) { return r.terr; });
+    vals.push(antAmsl);
+    var minV = Math.min.apply(null, vals);
+    var maxV = Math.max.apply(null, vals);
+    var lo = Math.floor((minV - 30) / 50) * 50;
+    var hi = Math.ceil((maxV + 30) / 50) * 50;
+    if (hi <= lo) hi = lo + 100;
+
+    function valToR(v) {
+      return minR + ((v - lo) / (hi - lo)) * (maxR - minR);
+    }
+
+    pctx.fillStyle = '#ffffff';
+    pctx.fillRect(0, 0, pw, ph);
+
+    // Elevation rings
+    var step = (hi - lo <= 200) ? 50 : ((hi - lo <= 500) ? 100 : 200);
+    pctx.font = '10px Helvetica, Arial, sans-serif';
+    for (var rv = lo; rv <= hi; rv += step) {
+      var rr = valToR(rv);
+      pctx.beginPath();
+      pctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      pctx.strokeStyle = '#dddddd';
+      pctx.lineWidth = 1;
+      pctx.stroke();
+      pctx.fillStyle = '#666666';
+      pctx.fillText(rv + "'", cx + 3, cy - rr + 10);
+    }
+
+    // Compass spokes & labels
+    var dirs = ['N (0\u00B0)', '45\u00B0', 'E (90\u00B0)', '135\u00B0', 'S (180\u00B0)', '225\u00B0', 'W (270\u00B0)', '315\u00B0'];
+    pctx.font = 'bold 11px Helvetica, Arial, sans-serif';
+    pctx.textAlign = 'center';
+    pctx.textBaseline = 'middle';
+    for (var i = 0; i < 8; i++) {
+      var az = i * 45;
+      var th = (az - 90) * Math.PI / 180;
+      pctx.beginPath();
+      pctx.moveTo(cx + minR * Math.cos(th), cy + minR * Math.sin(th));
+      pctx.lineTo(cx + maxR * Math.cos(th), cy + maxR * Math.sin(th));
+      pctx.strokeStyle = '#cccccc';
+      pctx.lineWidth = 1;
+      pctx.stroke();
+      pctx.fillStyle = '#222222';
+      pctx.fillText(dirs[i], cx + (maxR + 24) * Math.cos(th), cy + (maxR + 20) * Math.sin(th));
+    }
+
+    // Filled average terrain polygon
+    pctx.beginPath();
+    haatRadials.forEach(function(r, idx) {
+      var th = (r.az - 90) * Math.PI / 180;
+      var radR = valToR(r.terr);
+      var x = cx + radR * Math.cos(th);
+      var y = cy + radR * Math.sin(th);
+      if (idx === 0) pctx.moveTo(x, y);
+      else pctx.lineTo(x, y);
+    });
+    pctx.closePath();
+    pctx.fillStyle = 'rgba(160, 110, 50, 0.30)';
+    pctx.fill();
+    pctx.strokeStyle = '#7a4b1e';
+    pctx.lineWidth = 2;
+    pctx.stroke();
+
+    // Dashed TX Antenna AMSL reference circle
+    var antR = valToR(antAmsl);
+    pctx.save();
+    pctx.beginPath();
+    pctx.arc(cx, cy, antR, 0, Math.PI * 2);
+    pctx.setLineDash([6, 4]);
+    pctx.strokeStyle = '#1d5bbf';
+    pctx.lineWidth = 2;
+    pctx.stroke();
+    pctx.restore();
+
+    // Colored dots on each radial vertex
+    haatRadials.forEach(function(r) {
+      var th = (r.az - 90) * Math.PI / 180;
+      var radR = valToR(r.terr);
+      var x = cx + radR * Math.cos(th);
+      var y = cy + radR * Math.sin(th);
+      pctx.beginPath();
+      pctx.arc(x, y, 4, 0, Math.PI * 2);
+      pctx.fillStyle = r.color;
+      pctx.fill();
+      pctx.strokeStyle = '#ffffff';
+      pctx.lineWidth = 1;
+      pctx.stroke();
+    });
+
+    // Legend strip at bottom of polar chart
+    pctx.textAlign = 'left';
+    pctx.textBaseline = 'alphabetic';
+    pctx.font = '10px Helvetica, Arial, sans-serif';
+    pctx.fillStyle = '#7a4b1e';
+    pctx.fillRect(12, ph - 18, 12, 8);
+    pctx.fillStyle = '#222222';
+    pctx.fillText('Avg Terrain (AMSL)', 28, ph - 10);
+    pctx.strokeStyle = '#1d5bbf';
+    pctx.lineWidth = 2;
+    pctx.beginPath(); pctx.moveTo(138, ph - 14); pctx.lineTo(154, ph - 14); pctx.stroke();
+    pctx.fillText('Ant: ' + antAmsl.toFixed(1) + "' AMSL", 158, ph - 10);
+    pctx.fillText('HAAT: ' + haatOverall + "'", 275, ph - 10);
+
+    var dlBtn = document.getElementById('haat-png-dl');
+    if (dlBtn) {
+      dlBtn.href = pc.toDataURL('image/png');
+      dlBtn.download = 'HAAT-' + app.dataset.lat + '_' + app.dataset.lon + '.png';
+    }
+  })();
 
   var rfOverlay = null;
   var processedUrls = {};
@@ -1329,6 +1654,34 @@ MAP_HTML2
           ctx.restore();
         }
       }
+      if (showHaatChk && showHaatChk.checked && haatDrawItems.length > 0) {
+        var txPt = map.latLngToContainerPoint([txLat, txLon]);
+        haatDrawItems.forEach(function(hd) {
+          var p2  = map.latLngToContainerPoint(hd.p2);
+          var p10 = map.latLngToContainerPoint(hd.p10);
+          ctx.save();
+          ctx.strokeStyle = '#777777';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(txPt.x, txPt.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.strokeStyle = hd.color;
+          ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.moveTo(p2.x, p2.y); ctx.lineTo(p10.x, p10.y); ctx.stroke();
+          ctx.font = 'bold 10px Helvetica, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          var lw = ctx.measureText(hd.lbl).width;
+          ctx.fillStyle = 'rgba(255,255,255,0.90)';
+          ctx.fillRect(p10.x - lw / 2 - 3, p10.y - 8, lw + 6, 15);
+          ctx.strokeStyle = '#444444';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(p10.x - lw / 2 - 3, p10.y - 8, lw + 6, 15);
+          ctx.fillStyle = hd.color;
+          ctx.fillText(hd.lbl, p10.x, p10.y);
+          ctx.restore();
+        });
+      }
       var pt = map.latLngToContainerPoint([txLat, txLon]);
       ctx.beginPath(); ctx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
       ctx.fillStyle = '#ff2222'; ctx.fill();
@@ -1393,7 +1746,7 @@ MAP_HTML2
 SHOT_HTML
   }
 
-  print {$page_fh} "<br><center><a href=\"$esc_dir/LRLoss.pdf\"><font face=\"Helvetica\"><b>PDF File</b></font></a></center>\n";
+  print {$page_fh} "<br><center><a href=\"$esc_dir/LRLoss.pdf\"><font face=\"Helvetica\" target=\"_blank\"><b>PDF File</b></font></a></center>\n";
   print {$page_fh} "</center></body></html>\n";
   close($page_fh) or die "Can't close page.html.tmp: $!\n";
   rename("page.html.tmp", "page.html") or die "Can't rename page.html: $!\n";

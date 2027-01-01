@@ -3,7 +3,7 @@
 ## --> Longley-Rice Path Loss Analysis, longley.main.cgi
 ## --> Green Bay Professional Packet Radio, www.gbppr.net
 
-## This file Copyright 2004 <gbppr@gbppr.net> under the GPL
+## This file Copyright 2003-2027 <gbppr@gbppr.net> under the GPL
 ## NO WARRANTY. Please send bug reports / patches / reports.
 
 # Setup
