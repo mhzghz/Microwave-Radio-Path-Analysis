@@ -7,7 +7,7 @@ link budgeting, Fresnel zone clearance, terrain/land-cover profiling, multipath
 reliability modeling, and topographical RF coverage mapping powered by SPLAT!,
 GDAL, gnuplot, ImageMagick, and Leaflet.
 
-  Version : v3.00 (Dec 2026)
+  Version : v3.10 (Dec 2026)
   License : GPL (Copyright 2003-2026 Green Bay Professional Packet Radio)
   Website : http://www.gbppr.net / http://www.gbppr.net/splat
   Contact : contact@gbppr.net
