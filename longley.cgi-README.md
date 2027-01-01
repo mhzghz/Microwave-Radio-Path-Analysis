@@ -1,4 +1,5 @@
-# GBPPR RF Path Analysis CGI Suite (`longley.cgi` & `linesite.cgi`)
+# GBPPR RF Path Analysis CGI Suite 
+(This README Covers `longley.cgi` & `linesite.cgi`)
 
 Web-based **Longley-Rice (ITM)** path-loss analysis and **Multi-Site Line-of-Sight (LOS)** terrain plotting tools powered by **SPLAT!**, **GDAL**, **USGS 3DEP LiDAR**, **ImageMagick**, **HTMLDOC**, and **Leaflet**.
 
@@ -17,7 +18,7 @@ Web-based **Longley-Rice (ITM)** path-loss analysis and **Multi-Site Line-of-Sig
 
 ### `longley.cgi` Parameters
 * **Transmitter Location:** `LAT1_D`, `LAT1_M`, `LAT1_S`, `LAT1_val` (`North`/`South`); `LON1_D`, `LON1_M`, `LON1_S`, `LON1_val` (`West`/`East`) — validated within `0–90°` lat and `0–180°` lon.
-* **Antenna Heights:** `tx_ant_ht` / `tx_ant_ht_val` (default `50 ft` AGL) and `rx_ant_ht` / `rx_ant_ht_val` (default `3 ft` AGL), in `feet` or `meters`.
+* **Antenna Heights:** `tx_ant_ht` / `tx_ant_ht_val` (default `50 ft` AGL) and `rx_ant_ht` / `rx_ant_ht_val` (default `6 ft` AGL), in `feet` or `meters`.
 * **Frequency & Power:** `frq` / `frq_val` (`MHz` or `GHz`, required `> 0`); `erp` / `erp_val` (`watts`, `kilowatts`, or `dBm`; defaults to `1.0 W` if `<= 0`).
 * **Polarization & Coverage:** `polar` (`Horizontal` or `Vertical`); `coverage` / `coverage_val` (`miles` or `kilometers`, `1–300`, default `20 mi`).
 * **ITM / Terrain Environment:**
@@ -33,7 +34,7 @@ Web-based **Longley-Rice (ITM)** path-loss analysis and **Multi-Site Line-of-Sig
 
 ### `linesite.cgi` Parameters (`linesite.main.cgi`)
 * **Up to 4 TX Sites:** `LAT1..4_*`, `LON1..4_*`, `tx1..4_ant_ht`, `tx1..4_ant_ht_val`. Site 1 is required; Sites 2–4 are optional (blank or all-zero entries are skipped). Any two active sites `>= 100` miles apart are rejected before processing.
-* **Receiver & Path Settings:** `rx_ant_ht` / `rx_ant_ht_val` (default `3 ft`), `k` (default `4/3`), `coverage` / `coverage_val` (max `100 mi`, default `20 mi`), `quality` (`Low / Fast` or `High / Slow`), `geo` (fallback state).
+* **Receiver & Path Settings:** `rx_ant_ht` / `rx_ant_ht_val` (default `6 ft`), `k` (default `4/3`), `coverage` / `coverage_val` (max `100 mi`, default `20 mi`), `quality` (`Low / Fast` or `High / Slow`), `geo` (fallback state).
 
 ### Internal Async Endpoints
 Both `longley.cgi` and `linesite.cgi` support:
@@ -110,7 +111,7 @@ which gdal_fillnodata gdal_fillnodata.py convert htmldoc
 ```
 
 ### 2. SPLAT! Binary & Elevation Tiles
-* **SPLAT! binary:** `/usr/local/bin/splat` (customized build supporting `-png`, `-kml`, `-ngs`, `-hd -sdelim _`, and HTML site reports).
+* **SPLAT! v2.0 binary:** `/usr/local/bin/splat` (customized build supporting `-png`, `-kml`, `-ngs`, `-hd -sdelim _`, and HTML site reports).
 * **Standard 3 arc-second tiles & US city/county overlays:** `/usr/splat/sdf/` (`*.sdf`, `XX.dat`, `XX.co.dat`).
 * **HD 1 arc-second tiles (optional):** `/usr/splat/sdf-hd/` (`LAT1_LAT2_LON1_LON2-hd.sdf`).
 
