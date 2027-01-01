@@ -18,7 +18,7 @@ Web-based **Longley-Rice (ITM)** path-loss analysis and **Multi-Site Line-of-Sig
 
 ### `longley.cgi` Parameters
 * **Transmitter Location:** `LAT1_D`, `LAT1_M`, `LAT1_S`, `LAT1_val` (`North`/`South`); `LON1_D`, `LON1_M`, `LON1_S`, `LON1_val` (`West`/`East`) — validated within `0–90°` lat and `0–180°` lon.
-* **Antenna Heights:** `tx_ant_ht` / `tx_ant_ht_val` (default `50 ft` AGL) and `rx_ant_ht` / `rx_ant_ht_val` (default `10 ft` AGL), in `feet` or `meters`.
+* **Antenna Heights:** `tx_ant_ht` / `tx_ant_ht_val` (default `50 ft` AGL) and `rx_ant_ht` / `rx_ant_ht_val` (default `6 ft` AGL), in `feet` or `meters`.
 * **Frequency & Power:** `frq` / `frq_val` (`MHz` or `GHz`, required `> 0`); `erp` / `erp_val` (`watts`, `kilowatts`, or `dBm`; defaults to `1.0 W` if `<= 0`).
 * **Polarization & Coverage:** `polar` (`Horizontal` or `Vertical`); `coverage` / `coverage_val` (`miles` or `kilometers`, `1–300`, default `20 mi`).
 * **ITM / Terrain Environment:**
