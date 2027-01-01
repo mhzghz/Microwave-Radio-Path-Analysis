@@ -111,7 +111,7 @@ which gdal_fillnodata gdal_fillnodata.py convert htmldoc
 ```
 
 ### 2. SPLAT! Binary & Elevation Tiles
-* **SPLAT! binary:** `/usr/local/bin/splat` (customized build supporting `-png`, `-kml`, `-ngs`, `-hd -sdelim _`, and HTML site reports).
+* **SPLAT! v2.0 binary:** `/usr/local/bin/splat` (customized build supporting `-png`, `-kml`, `-ngs`, `-hd -sdelim _`, and HTML site reports).
 * **Standard 3 arc-second tiles & US city/county overlays:** `/usr/splat/sdf/` (`*.sdf`, `XX.dat`, `XX.co.dat`).
 * **HD 1 arc-second tiles (optional):** `/usr/splat/sdf-hd/` (`LAT1_LAT2_LON1_LON2-hd.sdf`).
 
