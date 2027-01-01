@@ -116,7 +116,7 @@ print <<EOF;
 <table border="1" cellpadding="6">
 <tr>
 <td align="right"><b>Receiver Antenna Height (Center-of-Radiation)&nbsp;&nbsp;</b></td>
-<td><input type="number" name="rx_ant_ht" min="1" max="2000" value="10" step="1">
+<td><input type="number" name="rx_ant_ht" min="1" max="2000" value="6" step="1">
 <select name="rx_ant_ht_val">
 <option selected>feet</option>
 <option>meters</option></select>

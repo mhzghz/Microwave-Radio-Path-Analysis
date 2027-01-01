@@ -577,7 +577,7 @@ eval {
   $tx_ant_ht = parse_float($tx_ant_ht, 0);
 
   if ($rx_ant_ht <= 0) {
-    $rx_ant_ht     = 3;
+    $rx_ant_ht     = 6;
     $rx_ant_ht_val = "feet";
   }
   if ($tx_ant_ht <= 0) {

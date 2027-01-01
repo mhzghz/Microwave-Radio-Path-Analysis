@@ -897,7 +897,7 @@ if ($pid2 > 0) {
 #
 eval {
   if ($rx_ant_ht <= 0) {
-    $rx_ant_ht     = 3;
+    $rx_ant_ht     = 6;
     $rx_ant_ht_val = 'feet';
   }
   my ($rx_ant_ht_m, $rx_ant_ht_ft);
@@ -940,7 +940,7 @@ eval {
     $cov_km = sprintf "%.1f", $coverage;
   }
 
-  write_status("Looking up transmitter location...");
+  write_status("Looking Up Transmitter Location...");
   my $primary = $active_sites[0];
   my ($state, $country, $city) = ('', 'N/A', 'N/A');
   eval {
