@@ -371,7 +371,7 @@ sub run_lidar_box {
             local $ENV{GDAL_DISABLE_READDIR_ON_OPEN}     = "EMPTY_DIR";
             local $ENV{CPL_VSIL_CURL_ALLOWED_EXTENSIONS} = ".tif";
             my ($rc_dsm, $gw_err) = run_log(
-              $gdalwarp, "-t_srs", "EPSG:$utm_epsg",
+              $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS", "-t_srs", "EPSG:$utm_epsg",
               "-te", $utm_xmin, $utm_ymin, $utm_xmax, $utm_ymax,
               "-ts", $grid_w, $grid_h,
               "-r", "bilinear", "-overwrite",
@@ -436,7 +436,7 @@ sub run_lidar_box {
     }
 
     my ($rc_vw, $vw_err) = run_log(
-      $gdalwarp, "-t_srs", "EPSG:$utm_epsg",
+      $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS", "-t_srs", "EPSG:$utm_epsg",
       "-te", $utm_xmin, $utm_ymin, $utm_xmax, $utm_ymax,
       "-ts", $grid_w, $grid_h,
       "-r", "near", "-wo", "INIT_DEST=0", "-overwrite",
@@ -521,7 +521,7 @@ COLORS
   for my $step (
     [ "gdal_translate mask",  $gdal_translate, "-a_srs", "EPSG:$utm_epsg", "-a_ullr", $utm_xmin, $utm_ymax, $utm_xmax, $utm_ymin, $mask_pgm, $mask_utm ],
     [ "gdaldem color-relief", $gdaldem, "color-relief", "-exact_color_entry", "-alpha", $mask_utm, $colors_txt, $color_utm ],
-    [ "gdalwarp 3857",        $gdalwarp, "-t_srs", "EPSG:3857", "-te", $m_xmin, $m_ymin, $m_xmax, $m_ymax, "-r", "near", "-overwrite", $color_utm, $color_3857 ],
+    [ "gdalwarp 3857",        $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS", "-t_srs", "EPSG:3857", "-te", $m_xmin, $m_ymin, $m_xmax, $m_ymax, "-r", "near", "-overwrite", $color_utm, $color_3857 ],
     [ "gdal_translate PNG",   $gdal_translate, "-of", "PNG", $color_3857, $out_png ],
   ) {
     my ($sname, @scmd) = @$step;
@@ -860,7 +860,7 @@ if ($pid1 > 0) {
         }
         if (data.done) {
           clearInterval(timer);
-          statusEl.textContent = 'Analysis complete! Loading results...';
+          statusEl.textContent = 'Analysis Complete! Loading Results...';
           window.location.replace('/cgi-bin/linesite.cgi?view=' + encodeURIComponent(jobId));
           return;
         }
@@ -1263,7 +1263,7 @@ eval {
         );
         if ($rc1 == 0 && -f "overlay_4326.tif") {
           my $rc2 = run_quiet(
-            $gdalwarp, "-t_srs", "EPSG:3857", "-r", "near",
+            $gdalwarp, "-multi", "-wo", "NUM_THREADS=ALL_CPUS", "-t_srs", "EPSG:3857", "-r", "near",
             "-te_srs", "EPSG:4326",
             "-te", $outer_west, $outer_south, $outer_east, $outer_north,
             "-overwrite", "overlay_4326.tif", "overlay_3857.tif"
@@ -1518,38 +1518,42 @@ WEB_HEAD
       print {$page_fh} "<blockquote>\n";
       print {$page_fh} "<table border=\"0\" cellpadding=\"2\">\n";
       print {$page_fh} "<tr>\n<td bgcolor=\"#CCCCBB\">\n<pre>\n";
-      print {$page_fh} "<b>   User Supplied Site Location :</b> <font color=\"blue\">$esc_lat_abs</font> $esc_lat_dir / <font color=\"blue\">$esc_lon_abs</font> $esc_lon_dir\n";
-      if (defined $s->{lidar_elev_ft}) {
-        my $elev_lbl = $s->{lidar_is_dsm} ? "LiDAR 2m Surface Elevation   :" : "3DEP LiDAR Terrain Elevation :";
-        print {$page_fh} "<b>  $elev_lbl</b> <font color=\"blue\">" . html_escape($s->{lidar_elev_ft}) . "</font> feet (" . html_escape($s->{lidar_elev_m}) . " meters) AMSL\n";
-      }
+	  #print {$page_fh} "<b>   User Supplied Site Location :</b> <font color=\"blue\">$esc_lat_abs</font> $esc_lat_dir / <font color=\"blue\">$esc_lon_abs</font> $esc_lon_dir\n";
+	  if (defined $s->{lidar_elev_ft}) {
+	    my $elev_lbl = $s->{lidar_is_dsm} ? "LiDAR 2m Surface Elevation   :" : "3DEP LiDAR Terrain Elevation :";
+		#print {$page_fh} "<b>  $elev_lbl</b> <font color=\"blue\">" . html_escape($s->{lidar_elev_ft}) . "</font> feet (" . html_escape($s->{lidar_elev_m}) . " meters) AMSL<br>\n";
+	  }
       print {$page_fh} $report;
-      print {$page_fh} "</pre>\n</td></tr></table></blockquote><br>\n";
+	  print {$page_fh} "</pre>\n</td></tr></table></blockquote><br>\n";
     }
     else {
       print {$page_fh} "<b><u>$esc_name</u></b><br><br>\n";
       print {$page_fh} "<blockquote>\n";
       print {$page_fh} "<table border=\"0\" cellpadding=\"2\">\n";
       print {$page_fh} "<tr>\n<td bgcolor=\"#CCCCBB\">\n<pre>\n";
-      print {$page_fh} "<b>   User Supplied Site Location :</b> <font color=\"blue\">$esc_lat_abs</font> $esc_lat_dir / <font color=\"blue\">$esc_lon_abs</font> $esc_lon_dir\n";
+	  #print {$page_fh} "<b>   User Supplied Site Location :</b> <font color=\"blue\">$esc_lat_abs</font> $esc_lat_dir / <font color=\"blue\">$esc_lon_abs</font> $esc_lon_dir\n";
       if (defined $s->{lidar_elev_ft}) {
         my $amsl_ft = sprintf("%.1f", $s->{lidar_elev_ft} + $s->{ht_ft});
         my $amsl_m  = sprintf("%.1f", $s->{lidar_elev_m}  + $s->{ht_m});
-        print {$page_fh} "<b>        LiDAR Base Elevation :</b> <font color=\"blue\">" . html_escape($s->{lidar_elev_ft}) . "</font> feet (" . html_escape($s->{lidar_elev_m}) . " meters) AMSL\n";
+        print {$page_fh} "<b>          LiDAR Base Elevation :</b> <font color=\"blue\">" . html_escape($s->{lidar_elev_ft}) . "</font> feet (" . html_escape($s->{lidar_elev_m}) . " meters) AMSL\n";
         print {$page_fh} "<b>                Antenna Height :</b> <font color=\"blue\">" . html_escape($s->{ht_ft}) . "</font> feet (" . html_escape($s->{ht_m}) . " m) AGL / <font color=\"blue\">$amsl_ft</font> feet ($amsl_m m) AMSL\n";
       }
       else {
         print {$page_fh} "<b>                Antenna Height :</b> <font color=\"blue\">" . html_escape($s->{ht_ft}) . "</font> feet (" . html_escape($s->{ht_m}) . " m) AGL\n";
       }
-      print {$page_fh} "</pre>\n</td></tr></table></blockquote><br>\n";
+	  print {$page_fh} "</pre>\n</td></tr></table></blockquote><br>\n";
     }
   }
 
-  print {$page_fh} "</blockquote><center>\n";
+  print {$page_fh} "<blockquote><table border=\"0\" cellpadding=\"2\">";
+  print {$page_fh} "<tr><td bgcolor=\"#CCCCBB\">\n<pre>";
+  print {$page_fh} "<b>K-Factor :</b> <font color=\"blue\">" . html_escape($k_str) . "</font><br><b>  Radius :</b> <font color=\"blue\">" . html_escape($cov_mi) . "</font> miles (" . html_escape($cov_km) . " km)<br>";
+  print {$page_fh} "<b>  Region :</b> <font color=\"blue\">" . html_escape("$country ($city, $state)") . "</font><br><b> Terrain :</b> <font color=\"blue\">" . html_escape($qual) . "</font></b>\n";
+  print {$page_fh} "</pre>\n</td></tr></table></blockquote><br>\n";
+
+  print {$page_fh} "<center>\n";
   print {$page_fh} $link_table_html;
   print {$page_fh} "<b>Approximate Line-of-Sight Radio Coverage with <font color=\"blue\">" . html_escape($rx_ant_ht_ft) . "</font> ft (" . html_escape($rx_ant_ht_m) . " m) Receive Antenna Height<br>";
-  print {$page_fh} "K-Factor: <font color=\"blue\">" . html_escape($k_str) . "</font>&nbsp;&nbsp;Radius: <font color=\"blue\">" . html_escape($cov_mi) . "</font> miles (" . html_escape($cov_km) . " km)&nbsp;&nbsp;";
-  print {$page_fh} "Region: <font color=\"blue\">" . html_escape("$country ($city, $state)") . "</font>&nbsp;&nbsp;Terrain: <font color=\"blue\">" . html_escape($qual) . "</font></b>\n";
 
   my $has_outer_overlay = ($overlay_file ne '' && -f $overlay_file && defined $outer_north && defined $outer_south && defined $outer_east && defined $outer_west) ? 1 : 0;
   my $has_map_overlay   = ($has_outer_overlay || (@lidar_patches > 0 && defined $kml_north)) ? 1 : 0;
